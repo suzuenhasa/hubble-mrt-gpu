@@ -74,6 +74,7 @@ def main():
     axA.set_xscale("log")
     axA.set_xticks(xs)
     axA.set_xticklabels(tiers)
+    axA.xaxis.set_minor_formatter(plt.NullFormatter())
     axA.set_ylim(-5, 114)
     axA.set_xlabel("Injected Peak Trail Brightness (A / σ_native per pixel, log scale)")
     axA.set_ylabel("Trail Recovery Rate / Recall (%)")

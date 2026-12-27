@@ -348,8 +348,16 @@ def main():
     ap.add_argument("--out-json", default="results/injection_recovery_benchmark.json", help="Output JSON path")
     ap.add_argument("--acstools-procs", type=int, default=8, help="CPU worker count for acstools.findsat_mrt")
     ap.add_argument("--skip-acstools", action="store_true", help="Skip acstools CPU baseline (GPU-only fast mode)")
+    ap.add_argument("--reuse-acstools-from", default="", help="Reuse acstools_b4 metrics from a prior JSON after asserting identical truths")
     ap.add_argument("--off-grid", action="store_true", help="Perturb all angles off 0.5-deg bins and rhos to subpixel values")
     args = ap.parse_args()
+
+    reuse_acstools = {}
+    if args.reuse_acstools_from:
+        prev_d = json.load(open(args.reuse_acstools_from))
+        for pc in prev_d["cases"]:
+            if "acstools_b4" in pc["methods"]:
+                reuse_acstools[pc["case_id"]] = (pc["truths"], pc["methods"]["acstools_b4"])
 
     os.makedirs(args.cache_dir, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
@@ -377,31 +385,14 @@ def main():
     cases = build_test_cases(scene_sigma, off_grid=args.off_grid)
     print(f"\n=== 2. Running Fixed {len(cases)}-Case Injection & Recovery Suite (off_grid={args.off_grid}) ===")
 
-    # Persistent-process GPU batch wall-time check on the 4 cached real scenes (20 chips in 1 process = equivalent timing boundary!)
-    persistent_wall_ms = {}
-    with tempfile.TemporaryDirectory(prefix="hubble_pers_bench_") as ptd:
-        pmf = os.path.join(ptd, "pers20.tsv")
-        with open(pmf, "w") as f:
-            for rep in range(5):
-                for sc_name, oid, _ in SCENES:
-                    f.write(f"{oid}_r{rep}\tACS/WFC\t{scene_paths[sc_name]}\n")
-        for m_key, ex_flag in (("brady_b2", False), ("exact_b2", True)):
-            cmd = [args.binary, "--manifest", pmf, "--out-jsonl", os.path.join(ptd, f"{m_key}.jsonl"),
-                   "--ext", "4", "--binsize", "2", "--workers", "4"]
-            if ex_flag:
-                cmd.append("--exact-mrt")
-            t0 = time.perf_counter()
-            subprocess.run(cmd, check=True, capture_output=True)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            persistent_wall_ms[m_key] = round(dt_ms / 20.0, 2)
-        print(f"  Persistent-process wall time (20 local FITS chips in 1 process, incl. disk I/O + GPU + JSONL): "
-              f"brady_b2={persistent_wall_ms['brady_b2']:.1f} ms/chip | exact_b2={persistent_wall_ms['exact_b2']:.1f} ms/chip")
-
     rng = np.random.default_rng(20261227)
     methods = ["brady_b2", "exact_b2"] + ([] if args.skip_acstools else ["acstools_b4"])
     results_by_case = []
+    persistent_wall_ms = {}
+    persistent_wall_details = {}
 
     with tempfile.TemporaryDirectory(prefix="hubble_inj_run_") as tmpd:
+        manifest_rows = []
         for ci, case in enumerate(cases, 1):
             sc_name = case["scene"]
             src_p = scene_paths[sc_name]
@@ -418,6 +409,7 @@ def main():
                     truths = []
                 hdul.writeto(work_fits, overwrite=True)
 
+            manifest_rows.append((case["case_id"], "ACS/WFC", work_fits))
             row = {
                 "case_id": case["case_id"],
                 "group": case["group"],
@@ -431,6 +423,11 @@ def main():
 
             for m in methods:
                 mdir = os.path.join(tmpd, f"{case['case_id']}_{m}")
+                if m == "acstools_b4" and case["case_id"] in reuse_acstools:
+                    prev_truths, prev_m = reuse_acstools[case["case_id"]]
+                    assert prev_truths == truths, f"Truth mismatch when reusing acstools for {case['case_id']}!"
+                    row["methods"][m] = dict(prev_m)
+                    continue
                 if m == "brady_b2":
                     dets, pmask, w_ms, g_ms, rho_res = run_gpu_detector(args.binary, work_fits, mdir, exact_mrt=False, binsize=2)
                 elif m == "exact_b2":
@@ -463,7 +460,6 @@ def main():
                     "compute_ms": round(g_ms, 2),
                 }
 
-            os.remove(work_fits)
             results_by_case.append(row)
             summary_str = " | ".join(
                 f"{m}:{row['methods'][m]['n_tp']}/{len(truths)}(FP={row['methods'][m]['n_fp']},IoU={row['methods'][m]['mask_iou']:.2f},{row['methods'][m]['compute_ms']:.0f}ms)"
@@ -471,8 +467,72 @@ def main():
             )
             print(f"  [{ci:2d}/{len(cases)}] {case['case_id']:30s} -> {summary_str}", flush=True)
 
+        # Equivalent-workload persistent-process benchmark over the EXACT SAME 37 injected FITS files,
+        # writing native 4096x2048 FITS masks + JSONL catalog for every single case!
+        pmf = os.path.join(tmpd, "all37_injected.tsv")
+        with open(pmf, "w") as f:
+            for cid, inst, fp in manifest_rows:
+                f.write(f"{cid}\t{inst}\t{fp}\n")
+        print(f"\n=== 2b. Identical-Workload Persistent-Process Benchmark (all {len(cases)} injected FITS + native FITS masks) ===")
+        by_cid = {r["case_id"]: r for r in results_by_case}
+        for m_key, ex_flag in (("brady_b2", False), ("exact_b2", True)):
+            # Sequential --workers 1 (per-case median & mean wall time including disk read + GPU + native mask write)
+            m_dir1 = os.path.join(tmpd, f"masks_w1_{m_key}")
+            os.makedirs(m_dir1, exist_ok=True)
+            j_out1 = os.path.join(tmpd, f"pers_w1_{m_key}.jsonl")
+            cmd1 = [args.binary, "--manifest", pmf, "--out-jsonl", j_out1, "--write-masks-dir", m_dir1,
+                    "--ext", "4", "--binsize", "2", "--workers", "1"]
+            if ex_flag:
+                cmd1.append("--exact-mrt")
+            t0 = time.perf_counter()
+            subprocess.run(cmd1, check=True, capture_output=True)
+            tot_w1_ms = (time.perf_counter() - t0) * 1000.0
+            per_case_w1 = []
+            for line in open(j_out1):
+                rec = json.loads(line)
+                if rec.get("_meta"):
+                    continue
+                ew = float(rec["exp_wall_ms"])
+                per_case_w1.append(ew)
+                if rec["obs_id"] in by_cid:
+                    by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_wall_ms"] = round(ew, 2)
+                    by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_io_ms"] = round(float(rec["io_ms"]), 2)
+                    by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_mask_ms"] = round(float(rec["mask_ms"]), 2)
+            assert len(per_case_w1) == len(cases)
+            # Pipelined --workers 4 (overlapping FITS disk reads with GPU + native mask write)
+            m_dir4 = os.path.join(tmpd, f"masks_w4_{m_key}")
+            os.makedirs(m_dir4, exist_ok=True)
+            j_out4 = os.path.join(tmpd, f"pers_w4_{m_key}.jsonl")
+            cmd4 = [args.binary, "--manifest", pmf, "--out-jsonl", j_out4, "--write-masks-dir", m_dir4,
+                    "--ext", "4", "--binsize", "2", "--workers", "4"]
+            if ex_flag:
+                cmd4.append("--exact-mrt")
+            t4 = time.perf_counter()
+            subprocess.run(cmd4, check=True, capture_output=True)
+            tot_w4_ms = (time.perf_counter() - t4) * 1000.0
+
+            med_w1 = round(float(np.median(per_case_w1)), 2)
+            mean_w1 = round(tot_w1_ms / len(cases), 2)
+            mean_w4 = round(tot_w4_ms / len(cases), 2)
+            persistent_wall_ms[m_key] = med_w1
+            persistent_wall_details[m_key] = {
+                "n_cases": len(cases),
+                "writes_native_masks": True,
+                "w1_median_ms": med_w1,
+                "w1_mean_ms": mean_w1,
+                "w4_batch_mean_ms": mean_w4,
+            }
+            print(f"  {m_key:10s} (37 identical injected FITS + 37 native 4096x2048 FITS masks): "
+                  f"w1_median={med_w1:.1f} ms | w1_mean={mean_w1:.1f} ms | w4_pipelined_mean={mean_w4:.1f} ms")
+
     # 3. Aggregate Summary Tables
-    summary = {"off_grid": args.off_grid, "scene_sigma_nat": scene_sigma, "persistent_wall_ms": persistent_wall_ms, "methods": {}}
+    summary = {
+        "off_grid": args.off_grid,
+        "scene_sigma_nat": scene_sigma,
+        "persistent_wall_ms": persistent_wall_ms,
+        "persistent_wall_details": persistent_wall_details,
+        "methods": {},
+    }
     print("\n" + "=" * 92)
     print("  INJECTION-AND-RECOVERY BENCHMARK SUMMARY")
     print("=" * 92)

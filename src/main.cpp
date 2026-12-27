@@ -103,12 +103,98 @@ struct ManifestItem {
 struct PrefetchedExposure {
     ManifestItem item;
     bool stream_ok = false;
+    double io_ms = 0.0;
     std::vector<HstImageHost> chips;
 };
 
+static bool write_trail_mask_fits(
+    const std::string& path,
+    const std::vector<HstImageHost>& chips,
+    const std::vector<MrtRunResult>& runs)
+{
+    if (chips.empty() || chips.size() != runs.size()) return false;
+    const auto& p_img = chips[0];
+    int total_confirmed = 0;
+    for (size_t ci = 0; ci < chips.size(); ++ci)
+        for (const auto& t : runs[ci].trails) if (t.confirmed) ++total_confirmed;
+
+    std::ofstream mf(path, std::ios::binary);
+    if (!mf) return false;
+    fitsout::write_header_block(mf, {
+        fitsout::card_bool("SIMPLE", true, "Standard FITS format"),
+        fitsout::card_int("BITPIX", 8),
+        fitsout::card_int("NAXIS", 0),
+        fitsout::card_bool("EXTEND", true, "Contains MASK image extensions with full WCS"),
+        fitsout::card_str("OBJECT", p_img.object_name),
+        fitsout::card_str("FILTER", p_img.filter_name),
+        fitsout::card_str("DATE-OBS", p_img.date_obs),
+        fitsout::card_dbl("EXPTIME", p_img.exptime_s, "Exposure time (s)"),
+        fitsout::card_int("NCHIPS", static_cast<int>(chips.size()), "Number of ACS chips masked"),
+        fitsout::card_int("NTRAILS", total_confirmed, "Confirmed satellite trails across all chips"),
+    });
+
+    for (size_t ci = 0; ci < chips.size(); ++ci) {
+        const auto& img = chips[ci];
+        const auto& rr  = runs[ci];
+        std::vector<uint8_t> mask(static_cast<size_t>(img.width) * img.height, 0);
+        int n_chip_trails = 0;
+        for (const auto& t : rr.trails) {
+            if (!t.confirmed) continue;
+            ++n_chip_trails;
+            double dx = t.x1_full - t.x0_full, dy = t.y1_full - t.y0_full;
+            double len2 = dx * dx + dy * dy;
+            if (len2 < 1.0) continue;
+            double inv_len = 1.0 / std::sqrt(len2);
+            double nx = -dy * inv_len, ny = dx * inv_len;
+            // Mask exact +/- 3*sigma (= width_px / 2) matching acstools.findsat_mrt
+            double half_w = std::max(4.0, 0.5 * static_cast<double>(t.width_px));
+            if (std::fabs(nx) > 1e-4) {
+                double inv_nx = 1.0 / nx;
+                double x_span = std::fabs(half_w * inv_nx) + 1.0;
+                for (int y = 0; y < img.height; ++y) {
+                    double xc = t.x0_full - (y - t.y0_full) * ny * inv_nx;
+                    int xlo = std::max(0, static_cast<int>(std::floor(xc - x_span)));
+                    int xhi = std::min(img.width - 1, static_cast<int>(std::ceil(xc + x_span)));
+                    uint8_t* row_p = mask.data() + static_cast<size_t>(y) * img.width;
+                    for (int x = xlo; x <= xhi; ++x) {
+                        double d = std::fabs((x - t.x0_full) * nx + (y - t.y0_full) * ny);
+                        if (d <= half_w) row_p[x] = 1;
+                    }
+                }
+            } else {
+                for (int y = 0; y < img.height; ++y) {
+                    uint8_t* row_p = mask.data() + static_cast<size_t>(y) * img.width;
+                    for (int x = 0; x < img.width; ++x) {
+                        double d = std::fabs((x - t.x0_full) * nx + (y - t.y0_full) * ny);
+                        if (d <= half_w) row_p[x] = 1;
+                    }
+                }
+            }
+        }
+        std::vector<fitsout::Card> cards = {
+            fitsout::card_str("XTENSION", "IMAGE"),
+            fitsout::card_int("BITPIX", 8, "8-bit trail mask (1=trail, 0=clean)"),
+            fitsout::card_int("NAXIS", 2),
+            fitsout::card_int("NAXIS1", img.width),
+            fitsout::card_int("NAXIS2", img.height),
+            fitsout::card_int("PCOUNT", 0),
+            fitsout::card_int("GCOUNT", 1),
+            fitsout::card_str("EXTNAME", "MASK"),
+            fitsout::card_int("EXTVER", (img.sci_ext == 4 ? 2 : 1)),
+            fitsout::card_int("SCIEXT", img.sci_ext, "Source SCI HDU index"),
+            fitsout::card_int("NTRAILS", n_chip_trails, "Confirmed trails written to mask"),
+        };
+        for (const auto& wc : img.wcs_cards) cards.push_back(fitsout::card_raw80(wc));
+        fitsout::write_header_block(mf, cards);
+        fitsout::write_u8(mf, mask.data(), mask.size());
+    }
+    return static_cast<bool>(mf);
+}
+
 static int run_manifest_batch(
     const std::string& manifest_path, const std::string& out_jsonl,
-    bool resume, int n_workers, int sci_ext, int binsize, float dtheta, bool exact_mrt)
+    bool resume, int n_workers, int sci_ext, int binsize, float dtheta, bool exact_mrt,
+    const std::string& write_masks_dir = "")
 {
     std::unordered_set<std::string> done_ids;
     bool has_existing_meta = false;
@@ -260,9 +346,11 @@ static int run_manifest_batch(
                 pe.item = todo[idx];
                 bool is_http = (pe.item.s3_url.rfind("http://", 0) == 0 ||
                                 pe.item.s3_url.rfind("https://", 0) == 0);
+                auto tio0 = std::chrono::steady_clock::now();
                 pe.stream_ok = is_http
                     ? stream_hst_acs_s3_multi(pe.item.s3_url, exts_to_run, pe.chips, true, range_threads)
                     : load_hst_fits_local_multi(pe.item.s3_url, exts_to_run, pe.chips, true);
+                pe.io_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
                 std::unique_lock<std::mutex> lk(q_mtx);
                 cv_not_full.wait(lk, [&]() { return abort_flag.load() || queue.size() < kMaxQueue; });
                 if (abort_flag.load()) break;
@@ -328,9 +416,12 @@ static int run_manifest_batch(
 
             bool gpu_ok = true;
             double exp_gpu_ms = 0.0;
+            double exp_mask_ms = 0.0;
             int exp_confirmed = 0;
             std::vector<TrailDetection> all_trails;
             std::vector<CurvedArcDetection> all_arcs;
+            std::vector<MrtRunResult> chip_runs;
+            if (!write_masks_dir.empty()) chip_runs.reserve(pe.chips.size());
             std::vector<float> bg_meds, img_stds;
             int psf_n = 0; float psf_e = 0.0f, psf_th = 0.0f;
 
@@ -347,6 +438,20 @@ static int run_manifest_batch(
                     all_trails.push_back(t);
                 }
                 for (const auto& a : r.curved_arcs) all_arcs.push_back(a);
+                if (!write_masks_dir.empty()) chip_runs.push_back(std::move(r));
+            }
+            if (gpu_ok && !write_masks_dir.empty()) {
+                auto tm0 = std::chrono::steady_clock::now();
+                std::string mpath = write_masks_dir + "/" + pe.item.obs_id + "_mask.fits";
+                if (!write_trail_mask_fits(mpath, pe.chips, chip_runs)) {
+                    std::fprintf(stderr, "[batch] Failed writing mask FITS: %s\n", mpath.c_str());
+                    io_error = true;
+                    abort_flag.store(true);
+                    cv_not_full.notify_all();
+                    cv_not_empty.notify_all();
+                    break;
+                }
+                exp_mask_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
             }
 
             if (!gpu_ok) {
@@ -370,7 +475,10 @@ static int run_manifest_batch(
                    << "\",\"shape\":[" << c0.height << "," << c0.width << "]"
                    << ",\"n_chips\":" << pe.chips.size()
                    << ",\"stream_mb\":" << (exp_bytes / 1e6)
+                   << ",\"io_ms\":" << pe.io_ms
                    << ",\"gpu_ms\":" << exp_gpu_ms
+                   << ",\"mask_ms\":" << exp_mask_ms
+                   << ",\"exp_wall_ms\":" << (pe.io_ms + exp_gpu_ms + exp_mask_ms)
                    << ",\"bg_med\":" << (bg_meds.empty() ? 0.0f : bg_meds[0])
                    << ",\"img_std\":" << (img_stds.empty() ? 0.0f : img_stds[0])
                    << ",\"mtflag\":" << (c0.mtflag ? 1 : 0)
@@ -481,6 +589,7 @@ int main(int argc, char** argv) {
     std::string out_dir = "results";
     std::string manifest_path;
     std::string out_jsonl = "results/batch_results.jsonl";
+    std::string write_masks_dir;
     bool resume = false;
     int workers = 4;
 
@@ -497,12 +606,13 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) out_dir = argv[++i];
         else if (std::strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) manifest_path = argv[++i];
         else if (std::strcmp(argv[i], "--out-jsonl") == 0 && i + 1 < argc) out_jsonl = argv[++i];
+        else if (std::strcmp(argv[i], "--write-masks-dir") == 0 && i + 1 < argc) write_masks_dir = argv[++i];
         else if (std::strcmp(argv[i], "--resume") == 0) resume = true;
         else if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) workers = std::max(1, std::atoi(argv[++i]));
     }
 
     if (!manifest_path.empty()) {
-        return run_manifest_batch(manifest_path, out_jsonl, resume, workers, sci_ext, binsize, dtheta, exact_mrt);
+        return run_manifest_batch(manifest_path, out_jsonl, resume, workers, sci_ext, binsize, dtheta, exact_mrt, write_masks_dir);
     }
 
     std::printf("===========================================================================\n");
@@ -807,66 +917,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 2. Multi-extension native 4096x2048 BITPIX=8 FITS trail mask with VERBATIM input WCS + SIP headers!
-    {
-        int total_confirmed = 0;
-        for (size_t ci = 0; ci < chips.size(); ++ci)
-            for (const auto& t : chip_primary_runs[ci].trails) if (t.confirmed) ++total_confirmed;
-
-        std::ofstream mf(out_dir + "/hubble_trail_mask.fits", std::ios::binary);
-        fitsout::write_header_block(mf, {
-            fitsout::card_bool("SIMPLE", true, "Standard FITS format"),
-            fitsout::card_int("BITPIX", 8),
-            fitsout::card_int("NAXIS", 0),
-            fitsout::card_bool("EXTEND", true, "Contains MASK image extensions with full WCS"),
-            fitsout::card_str("OBJECT", p_img.object_name),
-            fitsout::card_str("FILTER", p_img.filter_name),
-            fitsout::card_str("DATE-OBS", p_img.date_obs),
-            fitsout::card_dbl("EXPTIME", p_img.exptime_s, "Exposure time (s)"),
-            fitsout::card_int("NCHIPS", static_cast<int>(chips.size()), "Number of ACS chips masked"),
-            fitsout::card_int("NTRAILS", total_confirmed, "Confirmed satellite trails across all chips"),
-        });
-
-        for (size_t ci = 0; ci < chips.size(); ++ci) {
-            const auto& img = chips[ci];
-            const auto& rr  = chip_primary_runs[ci];
-            std::vector<uint8_t> mask(static_cast<size_t>(img.width) * img.height, 0);
-            int n_chip_trails = 0;
-            for (const auto& t : rr.trails) {
-                if (!t.confirmed) continue;
-                ++n_chip_trails;
-                double dx = t.x1_full - t.x0_full, dy = t.y1_full - t.y0_full;
-                double len2 = dx * dx + dy * dy;
-                if (len2 < 1.0) continue;
-                double inv_len = 1.0 / std::sqrt(len2);
-                double nx = -dy * inv_len, ny = dx * inv_len;
-                // Mask exact +/- 3*sigma (= width_px / 2) matching acstools.findsat_mrt
-                double half_w = std::max(4.0, 0.5 * static_cast<double>(t.width_px));
-                for (int y = 0; y < img.height; ++y) {
-                    for (int x = 0; x < img.width; ++x) {
-                        double d = std::fabs((x - t.x0_full) * nx + (y - t.y0_full) * ny);
-                        if (d <= half_w) mask[static_cast<size_t>(y) * img.width + x] = 1;
-                    }
-                }
-            }
-            std::vector<fitsout::Card> cards = {
-                fitsout::card_str("XTENSION", "IMAGE"),
-                fitsout::card_int("BITPIX", 8, "8-bit trail mask (1=trail, 0=clean)"),
-                fitsout::card_int("NAXIS", 2),
-                fitsout::card_int("NAXIS1", img.width),
-                fitsout::card_int("NAXIS2", img.height),
-                fitsout::card_int("PCOUNT", 0),
-                fitsout::card_int("GCOUNT", 1),
-                fitsout::card_str("EXTNAME", "MASK"),
-                fitsout::card_int("EXTVER", (img.sci_ext == 4 ? 2 : 1)),
-                fitsout::card_int("SCIEXT", img.sci_ext, "Source SCI HDU index"),
-                fitsout::card_int("NTRAILS", n_chip_trails, "Confirmed trails written to mask"),
-            };
-            // Copy full input WCS + SIP + D2IM/CPDIS cards verbatim from the streamed HST SCI header!
-            for (const auto& wc : img.wcs_cards) cards.push_back(fitsout::card_raw80(wc));
-            fitsout::write_header_block(mf, cards);
-            fitsout::write_u8(mf, mask.data(), mask.size());
-        }
+    // 2. Multi-extension native 4096x2048 BITPIX=8 FITS trail mask with self-contained TAN-SIP WCS headers
+    if (!write_trail_mask_fits(out_dir + "/hubble_trail_mask.fits", chips, chip_primary_runs)) {
+        std::fprintf(stderr, "Failed to write %s/hubble_trail_mask.fits\n", out_dir.c_str());
+        return 1;
     }
 
     std::printf("\n[done] Wrote %s/hubble_mrt_results.json, hubble_trail_cat.ecsv, hubble_trail_mask.fits\n", out_dir.c_str());

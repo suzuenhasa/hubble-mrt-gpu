@@ -123,6 +123,29 @@ with tempfile.TemporaryDirectory() as td:
     )
     assert rc3.returncode != 0, "Expected config-mismatch failure on --resume with wrong dtheta!"
     print("  [PASS] Resume config-mismatch guard rejected both binsize and dtheta mismatches")
+
+# 5e. Dominant-axis sampling duplicate-coordinate check (including diagonal power-of-2 ties-to-even!)
+import numpy as np
+for x0, y0, x1, y1 in [(0.0, 500.0, 500.0, 0.0), (0.0, 700.0, 700.0, 0.0), (0.0, 900.0, 900.0, 0.0),
+                       (0.0, 1024.0, 1024.0, 0.0), (0.0, 1500.0, 1500.0, 0.0), (10.0, 20.0, 4080.0, 2030.0)]:
+    dx, dy = np.float32(x1 - x0), np.float32(y1 - y0)
+    span = float(max(abs(dx), abs(dy)))
+    for cap in (128, 1024):
+        n_samp = min(cap, max(1, int(math.floor(span)) - 1))
+        inv_n = np.float32(1.0 / n_samp)
+        frac = (np.arange(n_samp, dtype=np.float32) + np.float32(0.5)) * inv_n
+        ix = np.rint(frac * dx + np.float32(x0)).astype(np.int32)
+        iy = np.rint(frac * dy + np.float32(y0)).astype(np.int32)
+        assert len(set(zip(ix.tolist(), iy.tolist()))) == n_samp, f"Duplicate pixels for ({x0},{y0})->({x1},{y1}) cap={cap}"
+    seg_span = 0.1 * span
+    n_seg = min(64, max(1, int(math.floor(seg_span)) - 1))
+    inv_s = np.float32(1.0 / n_seg)
+    for sg in range(10):
+        frac = (np.float32(sg) + (np.arange(n_seg, dtype=np.float32) + np.float32(0.5)) * inv_s) * np.float32(0.1)
+        ix = np.rint(frac * dx + np.float32(x0)).astype(np.int32)
+        iy = np.rint(frac * dy + np.float32(y0)).astype(np.int32)
+        assert len(set(zip(ix.tolist(), iy.tolist()))) == n_seg, f"Duplicate segment pixels for sg={sg}"
+print("  [PASS] Dominant-axis sampling produced 0 duplicate pixel coordinates across all diagonal/segment checks")
 PY
 
 echo "PASS: Build 0 warnings, FP64_OPS = 0, memcheck = 0, racecheck = 0, strict oracle & regressions passed!"

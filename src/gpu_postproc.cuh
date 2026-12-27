@@ -455,20 +455,26 @@ __global__ void gpu_trail_profile_kernel(
     }
     float nx = -dy / len, ny = dx / len;
     float d  = __int2float_rn(di - kHalfD);
+    // Keep dominant-axis step strictly > 1 px to avoid FP32 ties-to-even pixel duplication.
+    const float span = fmaxf(fabsf(dx), fabsf(dy));
+    int n_samp = min(128, max(1, static_cast<int>(floorf(span)) - 1));
+    float inv_n = 1.0f / __int2float_rn(n_samp);
 
     __shared__ float s_v[128];
     __shared__ int   s_cnt[128];
 
-    float frac = (__int2float_rn(tid) + 0.5f) * (1.0f / 128.0f);
-    int ix = __float2int_rn(fmaf(frac, dx, rq.x0_full) + d * nx);
-    int iy = __float2int_rn(fmaf(frac, dy, rq.y0_full) + d * ny);
     float val = 3.4e38f;
     int   ok  = 0;
-    if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
-        size_t idx = static_cast<size_t>(iy) * W + ix;
-        if ((static_cast<uint16_t>(dq[idx]) & bad_mask) == 0u) {
-            float fv = sci[idx];
-            if (isfinite(fv)) { val = fv - bg_median; ok = 1; }
+    if (tid < n_samp) {
+        float frac = (__int2float_rn(tid) + 0.5f) * inv_n;
+        int ix = __float2int_rn(fmaf(frac, dx, rq.x0_full) + d * nx);
+        int iy = __float2int_rn(fmaf(frac, dy, rq.y0_full) + d * ny);
+        if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
+            size_t idx = static_cast<size_t>(iy) * W + ix;
+            if ((static_cast<uint16_t>(dq[idx]) & bad_mask) == 0u) {
+                float fv = sci[idx];
+                if (isfinite(fv)) { val = fv - bg_median; ok = 1; }
+            }
         }
     }
     s_v[tid]   = val;
@@ -491,8 +497,8 @@ __global__ void gpu_trail_profile_kernel(
 }
 
 // Adaptive High-Density Native Profile Sampler (grid=(241, n_refine), block=256)
-// Samples up to min(1024, floor(len)) strictly distinct native pixels (spacing >= 1.0 px, zero
-// pixel duplication!) via a 4 KB SMEM 1024-element Bitonic Sort -> +2.83x SNR on faint/wide trails!
+// Cap the sample count by the dominant-axis span for each fixed profile offset.
+// The full sort still uses 1024 slots, padding unused entries with the sentinel.
 __global__ void gpu_trail_profile_dense_kernel(
     int W, int H, const float* __restrict__ sci, const int16_t* __restrict__ dq,
     uint16_t bad_mask, float bg_median,
@@ -512,7 +518,10 @@ __global__ void gpu_trail_profile_dense_kernel(
         if (tid == 0) out_profs[ti * kProfN + di] = __int_as_float(0x7FC00000);
         return;
     }
-    int n_samp = min(1024, max(128, static_cast<int>(floorf(len))));
+    // Arc-length spacing alone can round two diagonal samples to one pixel.
+    // Keep the dominant-axis step strictly above 1 to avoid ties-to-even.
+    const float span = fmaxf(fabsf(dx), fabsf(dy));
+    int n_samp = min(1024, max(1, static_cast<int>(floorf(span)) - 1));
     float inv_n = 1.0f / __int2float_rn(n_samp);
     float nx = -dy / len, ny = dx / len;
     float d  = __int2float_rn(di - kHalfD);
@@ -660,7 +669,9 @@ __global__ void gpu_trail_segments_kernel(
         return;
     }
     float nx = -dy / len, ny = dx / len;
-    int n_seg_pts = min(64, max(16, static_cast<int>(floorf(len * 0.1f))));
+    // Use the same dominant-axis spacing rule within each of the ten segments.
+    const float seg_span = 0.1f * fmaxf(fabsf(dx), fabsf(dy));
+    int n_seg_pts = min(64, max(1, static_cast<int>(floorf(seg_span)) - 1));
     float inv_seg_pts = 1.0f / __int2float_rn(n_seg_pts);
 
     constexpr int kScanPts = 24;
