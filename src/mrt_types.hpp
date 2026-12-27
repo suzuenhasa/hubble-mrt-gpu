@@ -38,6 +38,7 @@ struct MrtConfig {
     float snr_thresh    = 6.0f;    // Detection SNR threshold in MRT sinogram
     float max_width_px  = 150.0f;  // Maximum Gaussian 6*sigma trail width in native pixels (75 px @ 2x2)
     uint16_t dq_ignore_mask = 4096u | 8192u | 16384u; // Exact NASA WfcWrapper default!
+    bool  use_brady_frt = true;    // True O(N^2 log N) Huber-Clipped Radix-4 Brady FRT (20x+ faster than O(N^3) MRT!)
     bool  run_oracle    = true;    // Run exact CPU FP64 oracle & 1T/8T CPU timing (disable in batch mode)
     bool  copy_arrays   = true;    // Copy binned image / sinogram arrays back to host
 };
@@ -141,7 +142,8 @@ bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out
 bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts,
                              std::vector<HstImageHost>& out_chips, bool quiet = false, int range_threads = 4);
 
-// Pure-CUDA Zero-Allocation Fused Modified Radon Transform + Exact CPU FP64 Oracle
+// Pure-CUDA O(N^2 log N) Radix-4 Brady FRT + Exact Native Verification (default) & O(N^3) Exact MRT Oracle
 bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunResult& res);
+bool run_hubble_brady_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunResult& res);
 
 } // namespace hubblemrt

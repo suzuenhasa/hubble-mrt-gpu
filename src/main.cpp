@@ -45,7 +45,7 @@ struct PrefetchedExposure {
 
 static int run_manifest_batch(
     const std::string& manifest_path, const std::string& out_jsonl,
-    bool resume, int n_workers, int sci_ext, int binsize, float dtheta)
+    bool resume, int n_workers, int sci_ext, int binsize, float dtheta, bool exact_mrt)
 {
     std::unordered_set<std::string> done_ids;
     if (resume) {
@@ -151,12 +151,13 @@ static int run_manifest_batch(
     double total_gpu_ms = 0.0;
 
     MrtConfig cfg;
-    cfg.binsize     = binsize;
-    cfg.dtheta_deg  = dtheta;
-    cfg.min_length  = (binsize == 4) ? 50 : ((binsize == 2) ? 100 : 200);
-    cfg.snr_thresh  = 6.0f;
-    cfg.run_oracle  = false;
-    cfg.copy_arrays = false;
+    cfg.binsize       = binsize;
+    cfg.dtheta_deg    = dtheta;
+    cfg.min_length    = (binsize == 4) ? 50 : ((binsize == 2) ? 100 : 200);
+    cfg.snr_thresh    = 6.0f;
+    cfg.use_brady_frt = !exact_mrt;
+    cfg.run_oracle    = false;
+    cfg.copy_arrays   = false;
 
     while (true) {
         PrefetchedExposure pe;
@@ -195,7 +196,8 @@ static int run_manifest_batch(
 
             for (const auto& chip : pe.chips) {
                 MrtRunResult r;
-                if (!run_hubble_mrt_gpu(chip, cfg, r)) { gpu_ok = false; break; }
+                bool ok_c = cfg.use_brady_frt ? run_hubble_brady_gpu(chip, cfg, r) : run_hubble_mrt_gpu(chip, cfg, r);
+                if (!ok_c) { gpu_ok = false; break; }
                 exp_gpu_ms += r.total_gpu_ms;
                 bg_meds.push_back(r.bg_median);
                 img_stds.push_back(r.image_stddev);
@@ -318,6 +320,8 @@ int main(int argc, char** argv) {
     int binsize = 4;
     float dtheta = 0.5f;
     bool bench_all_bins = false;
+    bool exact_mrt = false;
+    int  bench_sustained = 0;
     std::string out_dir = "results";
     std::string manifest_path;
     std::string out_jsonl = "results/batch_results.jsonl";
@@ -330,6 +334,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--binsize") == 0 && i + 1 < argc) binsize = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--dtheta") == 0 && i + 1 < argc) dtheta = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--bench-all") == 0) bench_all_bins = true;
+        else if (std::strcmp(argv[i], "--exact-mrt") == 0) exact_mrt = true;
+        else if (std::strcmp(argv[i], "--bench-sustained") == 0 && i + 1 < argc) bench_sustained = std::max(1, std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) out_dir = argv[++i];
         else if (std::strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) manifest_path = argv[++i];
         else if (std::strcmp(argv[i], "--out-jsonl") == 0 && i + 1 < argc) out_jsonl = argv[++i];
@@ -338,7 +344,7 @@ int main(int argc, char** argv) {
     }
 
     if (!manifest_path.empty()) {
-        return run_manifest_batch(manifest_path, out_jsonl, resume, workers, sci_ext, binsize, dtheta);
+        return run_manifest_batch(manifest_path, out_jsonl, resume, workers, sci_ext, binsize, dtheta, exact_mrt);
     }
 
     std::printf("===========================================================================\n");
@@ -351,6 +357,58 @@ int main(int argc, char** argv) {
     if (!stream_hst_acs_s3_multi(s3_url, exts_to_run, chips) || chips.empty()) {
         std::fprintf(stderr, "Failed to stream Hubble ACS FITS from STScI S3.\n");
         return 1;
+    }
+
+    // Sustained back-to-back GPU compute benchmark (zero network wait / zero P8 idle clock drops!)
+    if (bench_sustained > 0) {
+        std::printf("\n=== SUSTAINED %d-ITERATION DUAL-CHIP GPU BENCHMARK (%zu chips in RAM, 0 network wait) ===\n",
+                    bench_sustained, chips.size());
+        for (int bs : {4, 2, 1}) {
+            for (bool use_brady : {true, false}) {
+                MrtConfig bcfg;
+                bcfg.binsize       = bs;
+                bcfg.dtheta_deg    = dtheta;
+                bcfg.min_length    = (bs == 4) ? 50 : ((bs == 2) ? 100 : 200);
+                bcfg.snr_thresh    = 6.0f;
+                bcfg.use_brady_frt = use_brady;
+                bcfg.run_oracle    = false;
+                bcfg.copy_arrays   = false;
+                // 3-iter warmup to lock P0 boost clocks
+                for (int w = 0; w < 3; ++w) {
+                    for (const auto& c : chips) {
+                        MrtRunResult tmp;
+                        if (use_brady) run_hubble_brady_gpu(c, bcfg, tmp);
+                        else           run_hubble_mrt_gpu(c, bcfg, tmp);
+                    }
+                }
+                int iters = (bs == 1 && !use_brady) ? std::min(bench_sustained, 5) : bench_sustained;
+                auto t0 = std::chrono::steady_clock::now();
+                double sum_pre = 0, sum_radon = 0, sum_post = 0, sum_h2d = 0;
+                int n_conf = 0;
+                for (int it = 0; it < iters; ++it) {
+                    n_conf = 0;
+                    for (const auto& c : chips) {
+                        MrtRunResult r;
+                        if (use_brady) run_hubble_brady_gpu(c, bcfg, r);
+                        else           run_hubble_mrt_gpu(c, bcfg, r);
+                        sum_h2d   += r.h2d_ms;
+                        sum_pre   += r.preproc_ms;
+                        sum_radon += r.mrt_gpu_ms;
+                        sum_post  += r.stats_gpu_ms + r.frangi_gpu_ms;
+                        for (const auto& tr : r.trails) if (tr.confirmed) ++n_conf;
+                    }
+                }
+                double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+                double exp_per_s = 1000.0 / wall_ms;
+                double sec_13k   = 13102.0 * wall_ms / 1000.0;
+                std::printf("  binsize=%d | %-20s | wall=%6.2f ms/exp (H2D=%4.1f Pre=%4.1f Radon=%5.1f Post=%4.1f) | %6.1f exp/s | 13,102 exps = %5.1f s | conf=%d\n",
+                            bs, use_brady ? "v6 Brady O(N^2logN)" : "v5 Exact O(N^3)",
+                            wall_ms, sum_h2d/iters, sum_pre/iters, sum_radon/iters, sum_post/iters,
+                            exp_per_s, sec_13k, n_conf);
+                std::fflush(stdout);
+            }
+        }
+        return 0;
     }
 
     // Choose primary chip for multi-resolution scaling benchmark & 4K sinogram export (ext=4 if present, else first)
@@ -367,21 +425,25 @@ int main(int argc, char** argv) {
         std::vector<int> bs_list = (ci == primary_chip_idx) ? bins_to_run : std::vector<int>{primary_bs};
         for (int bs : bs_list) {
             MrtConfig cfg;
-            cfg.binsize    = bs;
-            cfg.dtheta_deg = dtheta;
-            cfg.min_length = (bs == 4) ? 50 : ((bs == 2) ? 100 : 200);
-            cfg.snr_thresh = 6.0f;
+            cfg.binsize       = bs;
+            cfg.dtheta_deg    = dtheta;
+            cfg.min_length    = (bs == 4) ? 50 : ((bs == 2) ? 100 : 200);
+            cfg.snr_thresh    = 6.0f;
+            cfg.use_brady_frt = !exact_mrt;
 
-            std::printf("\n--- Chip ext=%d (WFC%d) | binsize=%d -> %dx%d, %d angles, dtheta=%.2f deg ---\n",
+            std::printf("\n--- Chip ext=%d (WFC%d) | %s | binsize=%d -> %dx%d ---\n",
                         img.sci_ext, (img.sci_ext == 4 ? 1 : 2),
-                        bs, img.width / bs, img.height / bs, static_cast<int>(180.0f / dtheta), dtheta);
+                        cfg.use_brady_frt ? "O(N^2 log N) Brady FRT" : "O(N^3) Exact MRT",
+                        bs, img.width / bs, img.height / bs);
             MrtRunResult r;
-            if (!run_hubble_mrt_gpu(img, cfg, r)) {
-                std::fprintf(stderr, "GPU MRT failed for ext=%d binsize=%d\n", img.sci_ext, bs);
+            bool ok_r = cfg.use_brady_frt ? run_hubble_brady_gpu(img, cfg, r) : run_hubble_mrt_gpu(img, cfg, r);
+            if (!ok_r) {
+                std::fprintf(stderr, "GPU Radon failed for ext=%d binsize=%d\n", img.sci_ext, bs);
                 return 1;
             }
-            std::printf("  Preproc (DQ+Med+Rebin): %7.2f ms | Fused MRT GPU: %7.2f ms | SNR+MF GPU: %5.2f ms | TOTAL GPU: %7.2f ms\n",
-                        r.preproc_ms, r.mrt_gpu_ms, r.stats_gpu_ms, r.total_gpu_ms);
+            std::printf("  Preproc (1-Pass Sky+Clip): %6.2f ms | %s GPU: %6.2f ms | Verify+Post GPU: %5.2f ms | TOTAL GPU: %6.2f ms\n",
+                        r.preproc_ms, cfg.use_brady_frt ? "Brady FRT" : "Fused MRT",
+                        r.mrt_gpu_ms, r.stats_gpu_ms, r.total_gpu_ms);
             std::printf("  Native C++ CPU Est    : 1T = %8.1f ms (%.1fx) | 8T = %8.1f ms (%.1fx)\n",
                         r.cpu_1t_est_ms, r.speedup_vs_1t, r.cpu_8t_est_ms, r.speedup_vs_8t);
             std::printf("  Exact CPU FP64 Oracle : %d rays checked | len_mismatches=%d | max_abs_err=%.3e\n",
