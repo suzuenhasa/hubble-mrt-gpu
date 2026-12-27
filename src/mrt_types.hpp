@@ -22,6 +22,7 @@ struct HstImageHost {
     double      stream_ms    = 0.0;
     std::vector<float>   sci; // [height * width] big-endian decoded to host FP32
     std::vector<int16_t> dq;  // [height * width] big-endian decoded to host int16
+    std::vector<std::string> wcs_cards; // Verbatim 80-byte WCS/SIP/metadata FITS cards from input SCI HDU
 };
 
 struct MrtConfig {
@@ -29,11 +30,13 @@ struct MrtConfig {
     float dtheta_deg    = 0.5f;    // STScI default: np.arange(0, 180, 0.5) -> 360 angles!
     int   min_length    = 25;      // Minimum valid pixels along ray
     float snr_thresh    = 6.0f;    // Detection SNR threshold in MRT sinogram
+    float max_width_px  = 150.0f;  // Maximum Gaussian 6*sigma trail width in native pixels (75 px @ 2x2)
     uint16_t dq_ignore_mask = 4096u | 8192u | 16384u; // Exact NASA WfcWrapper default!
 };
 
 struct TrailDetection {
     int   id            = 0;
+    int   sci_ext       = 4;    // Input SCI HDU index (1 = WFC2, 4 = WFC1)
     int   rho_idx       = 0;
     int   theta_idx     = 0;
     float rho_px        = 0.0f; // Binned-image rho offset from center
@@ -41,8 +44,17 @@ struct TrailDetection {
     float mrt_val       = 0.0f; // Median Radon intensity (electrons / binned px)
     float mrt_err       = 0.0f; // 1.25 * image_stddev / sqrt(length)
     float snr           = 0.0f; // (mrt_val - med_mrt) / mrt_err
+    float mf_snr        = 0.0f; // Multi-width matched-filter peak SNR on GPU sinogram
+    float mf_width_px   = 0.0f; // Best-matching matched-filter scale (native px)
+    float gauss_amp     = 0.0f; // Fitted 1D Gaussian amplitude on native 4096x2048 image (e-)
+    float gauss_sigma_px = 0.0f;// Fitted 1D Gaussian sigma (native px)
+    float fwhm_px       = 0.0f; // 2.35482 * gauss_sigma_px (native px)
+    float width_px      = 0.0f; // 6.0 * gauss_sigma_px (exact acstools 2 * 3*sigma trail width)
+    float profile_snr   = 0.0f; // Re-estimated native image-space SNR (gauss_amp / baseline_rms)
+    float fit_rms       = 0.0f; // Gaussian profile fit residual RMS (e-)
+    bool  confirmed     = false;// Passed Gaussian width, profile SNR, and segment persistence checks
     int   ray_length    = 0;    // Number of valid pixels along ray
-    float x0_full       = 0.0f; // Native 4096x2048 pixel endpoints
+    float x0_full       = 0.0f; // Native 4096x2048 pixel endpoints (sub-pixel Gaussian refined)
     float y0_full       = 0.0f;
     float x1_full       = 0.0f;
     float y1_full       = 0.0f;
@@ -50,7 +62,7 @@ struct TrailDetection {
     float y0_bin        = 0.0f;
     float x1_bin        = 0.0f;
     float y1_bin        = 0.0f;
-    float persistence   = 0.0f; // Fraction of ray bins above +2 sigma (distinguishes real trails vs bright stars!)
+    float persistence   = 0.0f; // Fraction of trail segments passing native-space continuity check
     float peak_flux     = 0.0f; // Median flux along streak on unbinned image
 };
 
@@ -88,6 +100,7 @@ struct MrtRunResult {
 
 // Zero-disk STScI Public S3 FITS Range Streamer (streams ONLY target SCI + DQ HDUs!)
 bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out);
+bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts, std::vector<HstImageHost>& out_chips);
 
 // Pure-CUDA Zero-Allocation Fused Modified Radon Transform + Exact CPU FP64 Oracle
 bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunResult& res);

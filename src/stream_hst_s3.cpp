@@ -182,7 +182,26 @@ struct HduInfo {
     uint64_t    hdr_bytes  = 0;
     uint64_t    data_off   = 0;
     uint64_t    data_bytes = 0;
+    std::vector<std::string> wcs_cards;
 };
+
+static bool is_preserved_wcs_card(const std::string& k) {
+    if (k.empty() || k == "SIMPLE" || k == "XTENSION" || k == "BITPIX" || k == "NAXIS" ||
+        k == "NAXIS1" || k == "NAXIS2" || k == "PCOUNT" || k == "GCOUNT" ||
+        k == "EXTNAME" || k == "EXTVER" || k == "EXTEND" || k == "BUNIT" ||
+        k == "BZERO" || k == "BSCALE" || k == "CHECKSUM" || k == "DATASUM" ||
+        k == "COMMENT" || k == "HISTORY" || k == "END") {
+        return false;
+    }
+    // Preserve all WCS, SIP, distortion, and pointing geometry cards verbatim
+    return (k.rfind("CTYPE", 0) == 0 || k.rfind("CRPIX", 0) == 0 || k.rfind("CRVAL", 0) == 0 ||
+            k.rfind("CD", 0) == 0    || k.rfind("CUNIT", 0) == 0 || k.rfind("WCS", 0) == 0   ||
+            k.rfind("LTV", 0) == 0   || k.rfind("LTM", 0) == 0   || k.rfind("A_", 0) == 0    ||
+            k.rfind("B_", 0) == 0    || k.rfind("AP_", 0) == 0   || k.rfind("BP_", 0) == 0   ||
+            k.rfind("CPDIS", 0) == 0 || k.rfind("DP", 0) == 0    || k.rfind("D2IM", 0) == 0  ||
+            k == "RADESYS" || k == "EQUINOX" || k == "ORIENTAT" || k == "PA_APER" ||
+            k == "VAFACTOR" || k == "CCDCHIP" || k == "RA_APER" || k == "DEC_APER");
+}
 
 static inline float read_be_f32(const uint8_t* p) {
     uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
@@ -198,24 +217,26 @@ static inline int16_t read_be_i16(const uint8_t* p) {
 
 } // namespace
 
-bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out) {
+bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts, std::vector<HstImageHost>& out_chips) {
+    out_chips.clear();
+    if (sci_exts.empty()) return false;
     double t0 = now_ms();
-    out = HstImageHost{};
-    out.url     = s3_url;
-    out.sci_ext = sci_ext;
     size_t sl = s3_url.rfind('/');
-    out.dataset = (sl != std::string::npos) ? s3_url.substr(sl + 1) : s3_url;
+    std::string dataset = (sl != std::string::npos) ? s3_url.substr(sl + 1) : s3_url;
 
-    const int dq_ext = sci_ext + 2; // Hubble ACS FLC/FLT: SCI=1->DQ=3, SCI=4->DQ=6!
+    int max_ext = 0;
+    for (int e : sci_exts) max_ext = std::max(max_ext, e + 2);
     void* curl = curl_api().easy_init();
     if (!curl) return false;
 
     std::vector<HduInfo> hdus;
     uint64_t off = 0;
-    std::string filt1, filt2;
+    std::string filt1, filt2, obj_name, date_obs;
+    double exptime_s = 0.0, ra_targ = 0.0, dec_targ = 0.0;
+    uint64_t hdr_streamed = 0;
 
-    std::printf("[s3-hst] Peeking FITS HDU table via HTTP Range (%s, zero disk)...\n", out.dataset.c_str());
-    for (int h = 0; h <= dq_ext; ++h) {
+    std::printf("[s3-hst] Peeking FITS HDU table via HTTP Range (%s, zero disk)...\n", dataset.c_str());
+    for (int h = 0; h <= max_ext; ++h) {
         std::vector<uint8_t> blk;
         if (!http_range(curl, s3_url, off, 34560, blk) || blk.size() < 2880) {
             std::fprintf(stderr, "[s3-hst] Failed reading HDU %d header at offset %llu\n",
@@ -223,7 +244,7 @@ bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out
             curl_api().easy_cleanup(curl);
             return false;
         }
-        out.bytes_streamed += blk.size();
+        hdr_streamed += blk.size();
 
         HduInfo hi;
         hi.index   = h;
@@ -248,13 +269,14 @@ bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out
                 else if (k == "GCOUNT") gcount = std::atoi(trim_fits_val(card).c_str());
                 else if (k == "EXTNAME") hi.extname = trim_fits_val(card);
                 else if (k == "EXTVER")  hi.extver = std::atoi(trim_fits_val(card).c_str());
-                else if (h == 0 && k == "TARGNAME") out.object_name = trim_fits_val(card);
+                else if (h == 0 && k == "TARGNAME") obj_name = trim_fits_val(card);
                 else if (h == 0 && k == "FILTER1")  filt1 = trim_fits_val(card);
                 else if (h == 0 && k == "FILTER2")  filt2 = trim_fits_val(card);
-                else if (h == 0 && k == "DATE-OBS") out.date_obs = trim_fits_val(card);
-                else if (h == 0 && k == "EXPTIME")  out.exptime_s = std::atof(trim_fits_val(card).c_str());
-                else if (h == 0 && k == "RA_TARG")  out.ra_targ = std::atof(trim_fits_val(card).c_str());
-                else if (h == 0 && k == "DEC_TARG") out.dec_targ = std::atof(trim_fits_val(card).c_str());
+                else if (h == 0 && k == "DATE-OBS") date_obs = trim_fits_val(card);
+                else if (h == 0 && k == "EXPTIME")  exptime_s = std::atof(trim_fits_val(card).c_str());
+                else if (h == 0 && k == "RA_TARG")  ra_targ = std::atof(trim_fits_val(card).c_str());
+                else if (h == 0 && k == "DEC_TARG") dec_targ = std::atof(trim_fits_val(card).c_str());
+                if (is_preserved_wcs_card(k)) hi.wcs_cards.emplace_back(card, 80);
             }
         }
         if (!found_end) {
@@ -269,47 +291,74 @@ bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out
         hi.data_bytes = static_cast<uint64_t>(std::abs(hi.bitpix) / 8) *
                         static_cast<uint64_t>(gcount) * (static_cast<uint64_t>(pcount) + nelem);
         uint64_t data_pad = ((hi.data_bytes + 2879ULL) / 2880ULL) * 2880ULL;
-        hdus.push_back(hi);
-        off = hi.data_off + data_pad;
+        hdus.push_back(std::move(hi));
+        off = hdus.back().data_off + data_pad;
     }
     curl_api().easy_cleanup(curl);
 
-    if (filt1.find("CLEAR") != std::string::npos) out.filter_name = filt2;
-    else if (filt2.find("CLEAR") != std::string::npos) out.filter_name = filt1;
-    else out.filter_name = filt1 + "+" + filt2;
+    std::string filter_name;
+    if (filt1.find("CLEAR") != std::string::npos) filter_name = filt2;
+    else if (filt2.find("CLEAR") != std::string::npos) filter_name = filt1;
+    else filter_name = filt1 + "+" + filt2;
 
-    const HduInfo& h_sci = hdus[sci_ext];
-    const HduInfo& h_dq  = hdus[dq_ext];
-    if (h_sci.bitpix != -32 || h_dq.bitpix != 16 || h_sci.naxis1 <= 0 || h_sci.naxis2 <= 0) {
-        std::fprintf(stderr, "[s3-hst] Unexpected SCI/DQ format: SCI(%d,%dx%d) DQ(%d)\n",
-                     h_sci.bitpix, h_sci.naxis1, h_sci.naxis2, h_dq.bitpix);
-        return false;
+    for (size_t ci = 0; ci < sci_exts.size(); ++ci) {
+        int sci_ext = sci_exts[ci];
+        int dq_ext  = sci_ext + 2;
+        if (dq_ext >= static_cast<int>(hdus.size())) return false;
+        const HduInfo& h_sci = hdus[sci_ext];
+        const HduInfo& h_dq  = hdus[dq_ext];
+        if (h_sci.bitpix != -32 || h_dq.bitpix != 16 || h_sci.naxis1 <= 0 || h_sci.naxis2 <= 0) {
+            std::fprintf(stderr, "[s3-hst] Unexpected SCI/DQ format for ext=%d\n", sci_ext);
+            return false;
+        }
+        HstImageHost out;
+        out.url              = s3_url;
+        out.dataset          = dataset;
+        out.object_name      = obj_name;
+        out.filter_name      = filter_name;
+        out.date_obs         = date_obs;
+        out.sci_ext          = sci_ext;
+        out.exptime_s        = exptime_s;
+        out.ra_targ          = ra_targ;
+        out.dec_targ         = dec_targ;
+        out.width            = h_sci.naxis1;
+        out.height           = h_sci.naxis2;
+        out.file_total_bytes = off;
+        out.wcs_cards        = h_sci.wcs_cards;
+        out.bytes_streamed   = (ci == 0) ? hdr_streamed : 0ULL;
+
+        std::printf("[s3-hst] Target='%s' Filter=%s Date=%s Exp=%.1fs | Streaming HDU %d SCI (%.2f MB) + HDU %d DQ (%.2f MB) + %zu WCS/SIP cards...\n",
+                    out.object_name.c_str(), out.filter_name.c_str(), out.date_obs.c_str(), out.exptime_s,
+                    sci_ext, h_sci.data_bytes / 1e6, dq_ext, h_dq.data_bytes / 1e6, out.wcs_cards.size());
+        std::fflush(stdout);
+
+        std::vector<uint8_t> raw_sci, raw_dq;
+        if (!http_range_parallel(s3_url, h_sci.data_off, h_sci.data_bytes, raw_sci, 4)) return false;
+        if (!http_range_parallel(s3_url, h_dq.data_off,  h_dq.data_bytes,  raw_dq,  4)) return false;
+        out.bytes_streamed += raw_sci.size() + raw_dq.size();
+
+        const size_t npix = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
+        out.sci.resize(npix);
+        out.dq.resize(npix);
+        for (size_t i = 0; i < npix; ++i) {
+            out.sci[i] = read_be_f32(raw_sci.data() + i * 4);
+            out.dq[i]  = read_be_i16(raw_dq.data()  + i * 2);
+        }
+        out.stream_ms = now_ms() - t0;
+        out_chips.push_back(std::move(out));
     }
-    out.width  = h_sci.naxis1;
-    out.height = h_sci.naxis2;
-    out.file_total_bytes = off;
 
-    std::printf("[s3-hst] Target='%s' Filter=%s Date=%s Exp=%.1fs | Streaming ONLY HDU %d SCI (%.2f MB) + HDU %d DQ (%.2f MB) (skipping ERR!)...\n",
-                out.object_name.c_str(), out.filter_name.c_str(), out.date_obs.c_str(), out.exptime_s,
-                sci_ext, h_sci.data_bytes / 1e6, dq_ext, h_dq.data_bytes / 1e6);
-    std::fflush(stdout);
+    uint64_t tot_b = 0;
+    for (const auto& c : out_chips) tot_b += c.bytes_streamed;
+    std::printf("[s3-hst] Streamed %zu chip(s) (%.2f MB total, 0.00 GB disk) in %.2f s\n",
+                out_chips.size(), tot_b / 1e6, (now_ms() - t0) / 1000.0);
+    return true;
+}
 
-    std::vector<uint8_t> raw_sci, raw_dq;
-    if (!http_range_parallel(s3_url, h_sci.data_off, h_sci.data_bytes, raw_sci, 4)) return false;
-    if (!http_range_parallel(s3_url, h_dq.data_off,  h_dq.data_bytes,  raw_dq,  4)) return false;
-    out.bytes_streamed += raw_sci.size() + raw_dq.size();
-
-    const size_t npix = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
-    out.sci.resize(npix);
-    out.dq.resize(npix);
-    for (size_t i = 0; i < npix; ++i) {
-        out.sci[i] = read_be_f32(raw_sci.data() + i * 4);
-        out.dq[i]  = read_be_i16(raw_dq.data()  + i * 2);
-    }
-
-    out.stream_ms = now_ms() - t0;
-    std::printf("[s3-hst] Streamed %dx%d SCI+DQ (%.2f MB total, 0.00 GB disk) in %.2f s!\n",
-                out.width, out.height, out.bytes_streamed / 1e6, out.stream_ms / 1000.0);
+bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out) {
+    std::vector<HstImageHost> chips;
+    if (!stream_hst_acs_s3_multi(s3_url, {sci_ext}, chips) || chips.empty()) return false;
+    out = std::move(chips[0]);
     return true;
 }
 

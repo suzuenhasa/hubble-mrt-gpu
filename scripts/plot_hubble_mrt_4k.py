@@ -72,17 +72,19 @@ dv0, dv1 = np.percentile(disp, 4), np.percentile(disp, 99.4)
 axA.imshow(disp, origin="lower", aspect="auto", cmap="magma", vmin=dv0, vmax=dv1)
 
 colors_t = ["#38BDF8", "#22C55E", "#FDE047", "#F43F5E"]
-for idx, t in enumerate(trails[:4]):
+conf_trails = [t for t in trails if t.get("confirmed", True)] or trails[:1]
+for idx, t in enumerate(conf_trails[:4]):
     col = colors_t[idx % len(colors_t)]
+    fwhm_s = f" | FWHM={t['fwhm_px']:.1f}px" if "fwhm_px" in t else ""
     axA.plot([t["x0_bin"], t["x1_bin"]], [t["y0_bin"], t["y1_bin"]],
              color=col, lw=1.6, ls="--", alpha=0.92,
-             label=f"Trail #{t['id']}: SNR={t['snr']:.1f}σ | θ={t['theta_deg']:.1f}°, ρ={t['rho_px']:+.0f}px ({t['persistence']*100:.0f}% cont.)")
+             label=f"Trail #{t['id']}: SNR={t['snr']:.1f}σ | θ={t['theta_deg']:.1f}°, ρ={t['rho_px']:+.0f}px{fwhm_s} ({t['persistence']*100:.0f}% cont.)")
 
 axA.set_xlabel(f"ACS/WFC X Pixel (binned {meta['primary_binsize']}x -> {W}x{H})")
 axA.set_ylabel("ACS/WFC Y Pixel")
-axA.set_title(f"A. Real Hubble ACS/WFC {meta['object']} ({meta['filter']}) — {len(trails)} Satellite Trail(s) Locked On",
+axA.set_title(f"A. Real Hubble ACS/WFC {meta['object']} ({meta['filter']}) — {len(conf_trails)} Confirmed Satellite Trail(s)",
               fontsize=11.5, fontweight="bold", pad=8)
-if trails:
+if conf_trails:
     axA.legend(loc="upper right", fontsize=8.0, framealpha=0.90, facecolor="#0F172A", edgecolor="#334155")
 
 # ============================================================================
@@ -93,7 +95,7 @@ rho0 = P * 0.5 - 0.5
 sv_max = max(12.0, float(np.percentile(sino, 99.95)))
 imB = axB.imshow(sino, origin="lower", aspect="auto", cmap="inferno",
                  extent=[0.0, 180.0, -rho0, P - 1 - rho0], vmin=-2.0, vmax=min(sv_max, 45.0))
-for idx, t in enumerate(trails[:4]):
+for idx, t in enumerate(conf_trails[:4]):
     col = colors_t[idx % len(colors_t)]
     axB.scatter([t["theta_deg"]], [t["rho_px"]], s=180, facecolors="none", edgecolors=col, linewidths=2.0, zorder=6)
     axB.annotate(f"#{t['id']} ({t['snr']:.1f}σ)",

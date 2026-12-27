@@ -13,9 +13,11 @@ struct Card {
     std::string key;
     std::string val;     // already formatted (string with quotes, number, or T/F)
     std::string comment;
+    std::string raw80;   // optional verbatim 80-byte FITS card
 };
 
 inline std::string format_card(const Card& c) {
+    if (c.raw80.size() == 80) return c.raw80;
     char buf[81];
     std::memset(buf, ' ', 80);
     buf[80] = '\0';
@@ -37,22 +39,28 @@ inline std::string format_card(const Card& c) {
     return std::string(buf, 80);
 }
 
+inline Card card_raw80(const std::string& raw) {
+    std::string s = raw;
+    if (s.size() < 80) s.append(80 - s.size(), ' ');
+    else if (s.size() > 80) s.resize(80);
+    return {"", "", "", s};
+}
 inline Card card_str(const char* k, const std::string& s, const char* cmt = "") {
     std::string q = "'" + s;
     if (q.size() < 9) q.append(9 - q.size(), ' ');
     q += "'";
-    return {k, q, cmt};
+    return {k, q, cmt, ""};
 }
 inline Card card_int(const char* k, int64_t v, const char* cmt = "") {
-    return {k, std::to_string(v), cmt};
+    return {k, std::to_string(v), cmt, ""};
 }
 inline Card card_dbl(const char* k, double v, const char* cmt = "") {
     char b[48];
     std::snprintf(b, sizeof(b), "%.12G", v);
-    return {k, b, cmt};
+    return {k, b, cmt, ""};
 }
 inline Card card_bool(const char* k, bool v, const char* cmt = "") {
-    return {k, v ? "T" : "F", cmt};
+    return {k, v ? "T" : "F", cmt, ""};
 }
 
 inline void write_header_block(std::ofstream& ofs, const std::vector<Card>& cards) {
