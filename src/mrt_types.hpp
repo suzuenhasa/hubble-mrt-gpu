@@ -75,7 +75,24 @@ struct TrailDetection {
     float seg_cv        = 0.0f; // Robust MAD/median of segment fluxes
     float seg_slope     = 0.0f; // End-to-end monotonic brightness ratio (first-3 vs last-3 segments)
     int   parallel_peaks = 0;   // Distinct parallel sinogram peaks at same angle (trailed-star / drift detector)
+    float frangi_score  = 0.0f; // Mean 2D multi-scale Hessian Frangi ridgeness along the MRT trail
     int   reject_flags  = 0;    // Bitmask: 1=edge/short, 2=bleed, 4=low_snr/diffuse, 8=mt/trailed, 16=spike, 32=low_pers
+};
+
+struct CurvedArcDetection {
+    int   id            = 0;
+    int   sci_ext       = 4;
+    int   npix_bin      = 0;
+    float span_full_px  = 0.0f; // Native chord span (px)
+    float sagitta_px    = 0.0f; // Peak bowing height from straight chord (native px)
+    float bend_deg      = 0.0f; // Total smooth tangent-angle bend end-to-end (deg)
+    float fit_rms_px    = 0.0f; // Parabola ribbon fit RMS (native px)
+    float tang_agree    = 0.0f; // Fraction of arc pixels whose Hessian tangent agrees with fitted curve
+    float mean_frangi   = 0.0f; // Mean 2D Frangi ridgeness along arc
+    float x0_full       = 0.0f; // Bounding/endpoint coordinates (native px)
+    float y0_full       = 0.0f;
+    float x1_full       = 0.0f;
+    float y1_full       = 0.0f;
 };
 
 struct MrtRunResult {
@@ -96,6 +113,7 @@ struct MrtRunResult {
     double preproc_ms    = 0.0;
     double mrt_gpu_ms    = 0.0;
     double stats_gpu_ms  = 0.0;
+    double frangi_gpu_ms = 0.0;
     double total_gpu_ms  = 0.0;
     double d2h_ms        = 0.0;
     // Exact CPU FP64 Oracle & Multi-Thread Benchmark
@@ -112,6 +130,7 @@ struct MrtRunResult {
     std::vector<int32_t> mrt_len;   // [pad_p * n_theta]
     std::vector<float> mrt_snr;     // [pad_p * n_theta]
     std::vector<TrailDetection> trails;
+    std::vector<CurvedArcDetection> curved_arcs;
 };
 
 // Zero-disk STScI Public S3 FITS Range Streamer (streams ONLY target SCI + DQ HDUs!)

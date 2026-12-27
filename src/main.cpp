@@ -188,6 +188,7 @@ static int run_manifest_batch(
             double exp_gpu_ms = 0.0;
             int exp_confirmed = 0;
             std::vector<TrailDetection> all_trails;
+            std::vector<CurvedArcDetection> all_arcs;
             std::vector<float> bg_meds, img_stds;
             int psf_n = 0; float psf_e = 0.0f, psf_th = 0.0f;
 
@@ -202,6 +203,7 @@ static int run_manifest_batch(
                     if (t.confirmed) ++exp_confirmed;
                     all_trails.push_back(t);
                 }
+                for (const auto& a : r.curved_arcs) all_arcs.push_back(a);
             }
 
             if (!gpu_ok) {
@@ -254,11 +256,27 @@ static int run_manifest_batch(
                        << ",\"scv\":" << t.seg_cv
                        << ",\"sslope\":" << t.seg_slope
                        << ",\"ppks\":" << t.parallel_peaks
+                       << ",\"frg\":" << t.frangi_score
                        << ",\"rlen\":" << t.ray_length
                        << ",\"lpx\":" << t.len_full_px
                        << ",\"bdq\":" << t.bad_dq_frac
                        << ",\"x0\":" << t.x0_full << ",\"y0\":" << t.y0_full
                        << ",\"x1\":" << t.x1_full << ",\"y1\":" << t.y1_full << "}";
+                }
+                js << "],\"n_curved\":" << all_arcs.size() << ",\"curved_arcs\":[";
+                for (size_t i = 0; i < all_arcs.size(); ++i) {
+                    const auto& a = all_arcs[i];
+                    if (i > 0) js << ",";
+                    js << "{\"ext\":" << a.sci_ext
+                       << ",\"npix\":" << a.npix_bin
+                       << ",\"span\":" << a.span_full_px
+                       << ",\"sag\":" << a.sagitta_px
+                       << ",\"bend\":" << a.bend_deg
+                       << ",\"rms\":" << a.fit_rms_px
+                       << ",\"tagr\":" << a.tang_agree
+                       << ",\"frg\":" << a.mean_frangi
+                       << ",\"x0\":" << a.x0_full << ",\"y0\":" << a.y0_full
+                       << ",\"x1\":" << a.x1_full << ",\"y1\":" << a.y1_full << "}";
                 }
                 js << "]}\n";
             }
