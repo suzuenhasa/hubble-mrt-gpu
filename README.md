@@ -1,3 +1,8 @@
+> [!WARNING]
+> **Experimental GPU Research Prototype — Not Officially Certified.**
+>
+> `hubble-mrt-gpu` is an open-science GPU/CUDA based prototype for detecting satellite trails. This was created to hopefully help others out and serve as a jump off point, and to further learn and improve my knowledge. It has not been endorsed, verified, or anything like that. I welcome anyone to try it out and see if they can get anything helpful from the results. 
+
 # hubble-mrt-gpu
 
 CUDA C++17 satellite-trail detector for Hubble Space Telescope `ACS/WFC` and `WFC3/UVIS` `_flc.fits` exposures (related to [spacetelescope/acstools#233](https://github.com/spacetelescope/acstools/issues/233)). Streams science (`SCI`) and data-quality (`DQ`) extensions directly from STScI's public S3 bucket into host/GPU memory via persistent Keep-Alive HTTP Range requests without writing raw input files to disk.
