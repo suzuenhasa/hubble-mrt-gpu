@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-cross_check_visits.py — Same-Visit Multi-Exposure Cross-Checker & Astropy ECSV 1.0 Exporter
-for hubble-mrt-gpu batch JSONL catalogs.
+cross_check_visits.py — Same-Visit Multi-Exposure Cross-Checker, Exposure-Eligibility
+Audit Table Writer & Astropy ECSV 1.0 Exporter for hubble-mrt-gpu batch JSONL catalogs.
 
 Astrophysical principle (ACS ISR 2022-08 / Kruk et al. 2023 / Nir et al. 2018):
   Hubble observations normally take 2-4 exposures of the same field in one visit
@@ -12,20 +12,53 @@ Astrophysical principle (ACS ISR 2022-08 / Kruk et al. 2023 / Nir et al. 2018):
     transient: present in 1 exposure and absent at that (theta, rho) in sibling exposures.
 
 Outputs:
-  1. Enriched JSONL with visit_status ('transient_verified', 'static_artifact', 'single_visit')
-  2. Clean Astropy ECSV 1.0 trail catalog containing verified satellite trails.
+  1. Enriched JSONL with visit_status ('transient_verified', 'static_artifact', 'single_visit', ...)
+  2. Clean Astropy ECSV 1.0 trail catalog containing verified satellite trails + transit_id.
+  3. Optional compact per-exposure TSV/CSV (--out-exposures) recording EVERY attempted exposure
+     (including zero-hit exposures) with eligibility flags so survey denominators are 100% reproducible.
 """
 
 import argparse
 import collections
+import gzip
 import json
 import math
 import sys
+
+CHIP_HEIGHT = {"ACS/WFC": 2048, "WFC3/UVIS": 2051}
 
 
 def angle_diff_deg(a, b):
     d = abs(a - b) % 180.0
     return min(d, 180.0 - d)
+
+
+def canonical_rho_binned(inst, t, binsize=2):
+    """Project native endpoint midpoint onto canonical STScI Radon normal (cos th, -sin th)."""
+    h = CHIP_HEIGHT.get(inst, 2048)
+    cx = (4096 // binsize - 1) / 2.0
+    cy = (h // binsize - 1) / 2.0
+    mx = (float(t["x0"]) + float(t["x1"])) / (2.0 * binsize) - cx
+    my = (float(t["y0"]) + float(t["y1"])) / (2.0 * binsize) - cy
+    rad = math.radians(float(t["th"]))
+    return mx * math.cos(rad) - my * math.sin(rad)
+
+
+def exposure_eligibility(r):
+    """Separate science eligibility from processing status ('ok')."""
+    if r.get("status") != "ok":
+        return False, str(r.get("status", "failed"))
+    reasons = []
+    ef = str(r.get("expflag") or "").strip()
+    sc = str(r.get("scan_typ") or "").strip()
+    mt = bool(r.get("mtflag"))
+    if ef and ef != "NORMAL":
+        reasons.append(f"expflag:{ef}")
+    if sc and sc not in ("N", "NONE"):
+        reasons.append(f"scan_typ:{sc}")
+    if mt:
+        reasons.append("mtflag")
+    return (len(reasons) == 0), ",".join(reasons)
 
 
 def _chord_dperp(t1, t2):
@@ -40,23 +73,79 @@ def _chord_dperp(t1, t2):
     return min(d1, d2)
 
 
-def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
-    recs = []
-    with open(in_jsonl, "r") as f:
+def _gap_miss_px(inst, a, b):
+    """Native-pixel miss from facing chip gap edges (top of SCI 1, bottom of SCI 4)."""
+    top = CHIP_HEIGHT.get(inst, 2048) - 1.0
+    return max(0.0, top - max(float(a["y0"]), float(a["y1"])), min(float(b["y0"]), float(b["y1"])))
+
+
+def assign_transits(inst, trails, angle_tol=5.0, max_gap_miss=100.0):
+    """Pair opposite-chip detections into unique satellite transits (angle + facing-edge check)."""
+    edges = []
+    for i, a in enumerate(trails):
+        if a["ext"] != 1:
+            continue
+        for j, b in enumerate(trails):
+            if b["ext"] != 4:
+                continue
+            dth = angle_diff_deg(a["th"], b["th"])
+            if dth <= angle_tol and _gap_miss_px(inst, a, b) <= max_gap_miss:
+                edges.append((dth, i, j))
+    used = {}
+    tid = 0
+    for _, i, j in sorted(edges):
+        if i not in used and j not in used:
+            tid += 1
+            used[i] = tid
+            used[j] = tid
+    for idx in range(len(trails)):
+        if idx not in used:
+            tid += 1
+            used[idx] = tid
+    for idx, t in enumerate(trails):
+        t["transit_idx"] = used[idx]
+    return tid
+
+
+def cross_check(in_jsonl, out_jsonl, out_ecsv, out_exposures="",
+                theta_tol=2.5, rho_tol=80.0, binsize=2, recompute_rho=False):
+    # Deduplicate by (instrument, obs_id), keeping the latest complete record (e.g., after retry)
+    recs_by_key = {}
+    rec_order = []
+    with open(in_jsonl, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            recs.append(json.loads(line))
+            r = json.loads(line)
+            if r.get("_meta"):
+                continue
+            key = (r.get("instrument", ""), r["obs_id"])
+            if key not in recs_by_key:
+                rec_order.append(key)
+            recs_by_key[key] = r
+    recs = [recs_by_key[k] for k in rec_order]
 
-    # Group successful exposures by HST 6-char visit prefix (obs_id[:6]) + instrument
+    # Optionally repair rho_px from canonical endpoint midpoint projection on legacy v6.0 JSONLs
+    if recompute_rho:
+        for r in recs:
+            inst = r.get("instrument", "")
+            for t in r.get("trails", []):
+                if all(k in t for k in ("x0", "y0", "x1", "y1", "th")):
+                    t["rho"] = round(canonical_rho_binned(inst, t, binsize=binsize), 3)
+
+    # Group eligible ok exposures by HST 6-char visit prefix (obs_id[:6]) + instrument
     by_visit = collections.defaultdict(list)
     for r in recs:
-        if r.get("status") == "ok":
+        elig, reason = exposure_eligibility(r)
+        r["eligible"] = elig
+        r["ineligible_reason"] = reason
+        if elig:
             visit = r["obs_id"][:6].lower()
             by_visit[(r.get("instrument", ""), visit)].append(r)
 
     n_ok = sum(1 for r in recs if r.get("status") == "ok")
+    n_eligible = sum(1 for r in recs if r.get("eligible"))
     n_raw_conf = 0
     n_static_rejected = 0
     n_gcr_rejected = 0
@@ -67,19 +156,38 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
     n_single_visit = 0
 
     final_rows = []
-    out_f = open(out_jsonl, "w") if out_jsonl else None
+    exp_rows = []
+    out_f = open(out_jsonl, "w", encoding="utf-8") if out_jsonl else None
 
     for r in recs:
+        visit_id = r["obs_id"][:6].lower()
+        r["visit_id"] = visit_id
         if r.get("status") != "ok":
+            r["n_visit_siblings"] = 0
+            r["n_final_confirmed"] = 0
+            r["n_unique_transits"] = 0
             if out_f:
                 out_f.write(json.dumps(r) + "\n")
+            exp_rows.append((r, 0, 0))
             continue
 
-        visit_key = (r.get("instrument", ""), r["obs_id"][:6].lower())
-        siblings = [s for s in by_visit[visit_key] if s["obs_id"] != r["obs_id"]]
+        inst = r.get("instrument", "")
+        elig = r["eligible"]
+        visit_key = (inst, visit_id)
+        siblings = [s for s in by_visit[visit_key] if s["obs_id"] != r["obs_id"]] if elig else []
         n_sib = len(siblings)
-        r["visit_id"] = visit_key[1]
         r["n_visit_siblings"] = n_sib
+
+        if not elig:
+            for t in r.get("trails", []):
+                t["visit_status"] = "ineligible_exposure"
+                t["final_confirmed"] = 0
+            r["n_final_confirmed"] = 0
+            r["n_unique_transits"] = 0
+            if out_f:
+                out_f.write(json.dumps(r) + "\n")
+            exp_rows.append((r, 0, 0))
+            continue
 
         # Stage 1: Same-visit static-artifact cross-check
         stage1_pass = []
@@ -95,9 +203,6 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
                 t["final_confirmed"] = 1
                 stage1_pass.append(t)
             else:
-                # Check if ANY sibling exposure in the same visit has a candidate (confirmed or unconfirmed
-                # persistent/high-SNR feature) at the same angle (+-theta_tol) and similar rho (+-rho_tol,
-                # accounting for typical HST dither shifts) on the same chip.
                 matched_sibs = 0
                 for sib in siblings:
                     sib_hit = False
@@ -130,11 +235,13 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
         # Stage 2: Sub-diffraction grazing-incidence cosmic ray guard.
         # External light through HST's 2.4 m mirror cannot focus below ~1.8 px FWHM and crosses
         # both CCD chips ~62% of the time; grazing cosmic rays hit one silicon wafer directly
-        # (FWHM clamped at 1.41 px, 0% dual-chip rate, clumpy Landau straggling scv).
+        # (FWHM < 1.5 px, 0% dual-chip rate, clumpy Landau straggling scv).
         stage2_pass = []
         for t in stage1_pass:
             dual_chip = any(
-                u is not t and u.get("ext") != t.get("ext") and angle_diff_deg(u["th"], t["th"]) <= 5.0
+                u is not t and u.get("ext") != t.get("ext")
+                and angle_diff_deg(u["th"], t["th"]) <= 5.0
+                and _gap_miss_px(inst, t if t["ext"] == 1 else u, u if t["ext"] == 1 else t) <= 100.0
                 for u in stage1_pass
             )
             fw = float(t.get("fwhm", 99.0))
@@ -152,8 +259,6 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
                 stage2_pass.append(t)
 
         # Stage 3: Same-chip overlapping wide-trail chord deduplication.
-        # Very bright defocused close-pass ribbons (FWHM 15-50 px) can emit overlapping side-lobe
-        # chords at +-3-10 deg on the same chip; retain the highest-pSNR primary chord.
         by_ext = collections.defaultdict(list)
         for t in stage2_pass:
             by_ext[t["ext"]].append(t)
@@ -177,8 +282,7 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
                     kept.append(t)
             stage3_pass.extend(kept)
 
-        # Stage 4: Unflagged mid-exposure gyro-slew guard (e.g., 1-gyro lock drop mid-exposure
-        # where EXPFLAG header remained NORMAL and produced a shower of trailed stars).
+        # Stage 4: Unflagged mid-exposure gyro-slew guard.
         max_par_chip = 0
         for ext in {t["ext"] for t in stage3_pass}:
             kts = [t for t in stage3_pass if t["ext"] == ext]
@@ -190,13 +294,17 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
         is_unflagged_slew = (len(stage3_pass) >= 5 and exp_s <= 200.0) or (max_par_chip >= 4)
 
         n_final_exp = 0
+        n_transits_exp = 0
         if is_unflagged_slew:
             n_slew_exps += 1
+            r["eligible"] = False
+            r["ineligible_reason"] = "gyro_slew_unflagged"
             for t in stage3_pass:
                 t["visit_status"] = "gyro_slew_unflagged"
                 t["final_confirmed"] = 0
                 n_slew_rejected += 1
         else:
+            n_transits_exp = assign_transits(inst, stage3_pass, angle_tol=5.0, max_gap_miss=100.0)
             for t in stage3_pass:
                 t["final_confirmed"] = 1
                 if t["visit_status"] == "single_visit":
@@ -207,15 +315,17 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
                 final_rows.append((r, t))
 
         r["n_final_confirmed"] = n_final_exp
+        r["n_unique_transits"] = n_transits_exp
         if out_f:
             out_f.write(json.dumps(r) + "\n")
+        exp_rows.append((r, n_final_exp, n_transits_exp))
 
     if out_f:
         out_f.close()
 
-    # Export Astropy ECSV 1.0 catalog
+    # Export Astropy ECSV 1.0 trail catalog
     if out_ecsv:
-        with open(out_ecsv, "w") as ef:
+        with open(out_ecsv, "w", encoding="utf-8") as ef:
             ef.write("# %ECSV 1.0\n")
             ef.write("# ---\n")
             ef.write("# datatype:\n")
@@ -226,6 +336,7 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
                 ("exptime_s", "float32"),
                 ("filter", "string"),
                 ("sci_ext", "int32"),
+                ("transit_id", "string"),
                 ("visit_status", "string"),
                 ("n_visit_siblings", "int32"),
                 ("theta_deg", "float32"),
@@ -249,24 +360,48 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, theta_tol=2.5, rho_tol=80.0):
             for r, t in final_rows:
                 flt = (r.get("filter") or "UNKNOWN").replace(" ", "_")
                 inst = (r.get("instrument") or "UNKNOWN").replace(" ", "_")
+                tid_str = f"{r['obs_id']}_T{t.get('transit_idx', 1)}"
                 ef.write(
                     f"{r['obs_id']} {inst} {r.get('date_obs','UNKNOWN')} "
-                    f"{r.get('exptime_s',0.0):.1f} {flt} {t['ext']} {t['visit_status']} "
+                    f"{r.get('exptime_s',0.0):.1f} {flt} {t['ext']} {tid_str} {t['visit_status']} "
                     f"{r.get('n_visit_siblings',0)} {t['th']:.2f} {t['rho']:.2f} "
                     f"{t['fwhm']:.2f} {t['w6s']:.2f} {t['psnr']:.2f} {t['snr']:.1f} "
                     f"{t['pers']:.2f} {t.get('sslope',1.0):.2f} {t['lpx']:.1f} "
                     f"{t['x0']:.2f} {t['y0']:.2f} {t['x1']:.2f} {t['y1']:.2f}\n"
                 )
 
+    # Export compact per-exposure audit manifest (every attempted exposure, including zero detections!)
+    if out_exposures:
+        opener = gzip.open if out_exposures.endswith(".gz") else open
+        with opener(out_exposures, "wt", encoding="utf-8") as xf:
+            xf.write("obs_id\tinstrument\tvisit_id\tdate_obs\texptime_s\tfilter\tn_chips\tstatus\teligible\tineligible_reason\texpflag\tscan_typ\tmtflag\tn_chip_trails\tn_unique_transits\n")
+            for r, nc, nt in exp_rows:
+                flt = (r.get("filter") or "").replace("\t", " ")
+                efl = (r.get("expflag") or "").replace("\t", " ")
+                sct = (r.get("scan_typ") or "").replace("\t", " ")
+                ir  = (r.get("ineligible_reason") or "").replace("\t", " ")
+                xf.write(
+                    f"{r['obs_id']}\t{r.get('instrument','')}\t{r.get('visit_id','')}\t"
+                    f"{r.get('date_obs','')}\t{float(r.get('exptime_s') or 0.0):.1f}\t{flt}\t"
+                    f"{int(r.get('n_chips') or 0)}\t{r.get('status','')}\t"
+                    f"{1 if r.get('eligible') else 0}\t{ir}\t{efl}\t{sct}\t"
+                    f"{1 if r.get('mtflag') else 0}\t{nc}\t{nt}\n"
+                )
+
     n_final_exps = len({r["obs_id"] for r, _ in final_rows})
-    print(f"[cross-check] {n_ok} ok exposures | raw confirmed trails={n_raw_conf} -> "
-          f"transient_verified={n_transient_verified}, single_visit={n_single_visit}, "
-          f"static_artifact={n_static_rejected}, grazing_cosmic_ray={n_gcr_rejected}, "
-          f"chord_duplicate={n_chord_rejected}, gyro_slew_unflagged={n_slew_rejected} ({n_slew_exps} exps)")
-    print(f"[cross-check] Final confirmed: {len(final_rows)} trails across {n_final_exps}/{n_ok} "
-          f"exposures ({100.0 * n_final_exps / max(1, n_ok):.2f}%)")
+    n_final_transits = sum(nt for _, _, nt in exp_rows)
+    n_elig_final = sum(1 for r, _, _ in exp_rows if r.get("eligible"))
+    print(f"[cross-check] {len(recs)} total | {n_ok} ok | {n_elig_final} eligible science exposures (after {n_slew_exps} unflagged slews)")
+    print(f"[cross-check] raw confirmed={n_raw_conf} -> transient_verified={n_transient_verified}, "
+          f"single_visit={n_single_visit}, static_artifact={n_static_rejected}, "
+          f"grazing_cosmic_ray={n_gcr_rejected}, chord_duplicate={n_chord_rejected}, "
+          f"gyro_slew_unflagged={n_slew_rejected} ({n_slew_exps} exps)")
+    print(f"[cross-check] Final verified: {len(final_rows)} chip trails, {n_final_transits} unique transits "
+          f"across {n_final_exps}/{n_elig_final} eligible exposures ({100.0 * n_final_exps / max(1, n_elig_final):.2f}%)")
     if out_ecsv:
         print(f"[cross-check] Wrote Astropy ECSV 1.0 catalog -> {out_ecsv}")
+    if out_exposures:
+        print(f"[cross-check] Wrote per-exposure eligibility manifest -> {out_exposures}")
 
 
 def main():
@@ -274,10 +409,14 @@ def main():
     ap.add_argument("--in-jsonl", required=True, help="Input batch JSONL from hubble-mrt-gpu --manifest")
     ap.add_argument("--out-jsonl", default="", help="Optional enriched output JSONL")
     ap.add_argument("--out-ecsv", required=True, help="Output Astropy ECSV 1.0 catalog")
+    ap.add_argument("--out-exposures", default="", help="Optional compact per-exposure TSV/TSV.GZ audit manifest")
     ap.add_argument("--theta-tol", type=float, default=2.5, help="Angle match tolerance in degrees")
     ap.add_argument("--rho-tol", type=float, default=80.0, help="Rho offset match tolerance in binned px")
+    ap.add_argument("--binsize", type=int, default=2, help="Binned grid factor for canonical rho recomputation")
+    ap.add_argument("--recompute-rho", action="store_true", help="Recompute canonical rho_px from native endpoints (for legacy v6.0 JSONL)")
     args = ap.parse_args()
-    cross_check(args.in_jsonl, args.out_jsonl, args.out_ecsv, args.theta_tol, args.rho_tol)
+    cross_check(args.in_jsonl, args.out_jsonl, args.out_ecsv, args.out_exposures,
+                args.theta_tol, args.rho_tol, args.binsize, args.recompute_rho)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@
 namespace hubblemrt {
 namespace brady {
 
-constexpr int kMaxBradyPeaks = 16384;
+constexpr int kMaxBradyPeaks = 32768;
 
 struct BradyPeak {
     int   quad;    // 0=V+, 1=V-, 2=H+, 3=H-
@@ -301,9 +301,13 @@ __global__ void gpu_brady_snr_mf_rowmax_kernel(
     if (s >= N) return;
     const float* row = sino + static_cast<size_t>(s) * W_ext;
 
-    // Best peak in this thread across the whole row s
+    // Track top-2 spatially separated peaks per thread across row s (|x2 - x1| >= kMinPeakSep)
+    // so a bright parallel trail cannot mask a fainter parallel neighbor at the same slope!
+    constexpr int kMinPeakSep = 32;
     float b1_sc = snr_thresh, b1_raw = 0.0f, b1_mf = 0.0f, b1_sig = 1.0f, b1_L = 0.0f;
     int   b1_x  = -1;
+    float b2_sc = snr_thresh, b2_raw = 0.0f, b2_mf = 0.0f, b2_sig = 1.0f, b2_L = 0.0f;
+    int   b2_x  = -1;
 
     for (int x0 = 0; x0 < W_ext; x0 += kTileX) {
         int total = kTileX + 2 * kRad;
@@ -363,23 +367,84 @@ __global__ void gpu_brady_snr_mf_rowmax_kernel(
                 }
                 float sc = fmaxf(raw, best_r);
                 if (sc > b1_sc) {
+                    float Lcur = brady_ray_len(x, s, N, W_q, H_eff);
+                    if (b1_x >= 0 && abs(x - b1_x) >= kMinPeakSep && b1_sc > b2_sc) {
+                        b2_sc = b1_sc; b2_raw = b1_raw; b2_mf = b1_mf;
+                        b2_sig = b1_sig; b2_L = b1_L; b2_x = b1_x;
+                    }
                     b1_sc  = sc;
                     b1_raw = raw;
                     b1_mf  = best_r;
                     b1_sig = best_s;
                     b1_x   = x;
-                    b1_L   = brady_ray_len(x, s, N, W_q, H_eff);
+                    b1_L   = Lcur;
+                } else if (sc > b2_sc && (b1_x < 0 || abs(x - b1_x) >= kMinPeakSep)) {
+                    b2_sc  = sc;
+                    b2_raw = raw;
+                    b2_mf  = best_r;
+                    b2_sig = best_s;
+                    b2_x   = x;
+                    b2_L   = brady_ray_len(x, s, N, W_q, H_eff);
                 }
             }
         }
         __syncthreads();
     }
 
-    // Parallel block reduction to find the winning peak along slope row s (0 global intermediate arrays!)
+    // Parallel block reduction #1: global winning peak along slope row s (0 global intermediate arrays!)
     __shared__ float sm_sc[kTileX], sm_raw[kTileX], sm_mf[kTileX], sm_sig[kTileX], sm_L[kTileX];
     __shared__ int   sm_x[kTileX];
+    __shared__ int   s_win1_x;
     sm_sc[tx] = b1_sc; sm_raw[tx] = b1_raw; sm_mf[tx] = b1_mf;
     sm_sig[tx] = b1_sig; sm_L[tx] = b1_L; sm_x[tx] = b1_x;
+    __syncthreads();
+
+    for (int off = kTileX / 2; off > 0; off >>= 1) {
+        if (tx < off) {
+            if (sm_x[tx + off] >= 0 && (sm_x[tx] < 0 || sm_sc[tx + off] > sm_sc[tx])) {
+                sm_sc[tx]  = sm_sc[tx + off];
+                sm_raw[tx] = sm_raw[tx + off];
+                sm_mf[tx]  = sm_mf[tx + off];
+                sm_sig[tx] = sm_sig[tx + off];
+                sm_L[tx]   = sm_L[tx + off];
+                sm_x[tx]   = sm_x[tx + off];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tx == 0) {
+        s_win1_x = sm_x[0];
+        if (sm_x[0] >= 0) {
+            int pos = atomicAdd(d_peak_cnt, 1);
+            if (pos < max_peaks) {
+                BradyPeak bp;
+                bp.quad    = quad;
+                bp.x_idx   = sm_x[0];
+                bp.s       = s;
+                bp.snr     = sm_raw[0];
+                bp.mf_snr  = sm_mf[0];
+                bp.mf_sig  = sm_sig[0];
+                bp.ray_len = sm_L[0];
+                d_peaks[pos] = bp;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Parallel block reduction #2: best spatially separated runner-up peak (|x - w1_x| >= kMinPeakSep)
+    int w1_x = s_win1_x;
+    if (w1_x < 0) return;
+
+    float c_sc = snr_thresh, c_raw = 0.0f, c_mf = 0.0f, c_sig = 1.0f, c_L = 0.0f;
+    int   c_x  = -1;
+    if (b1_x >= 0 && abs(b1_x - w1_x) >= kMinPeakSep) {
+        c_sc = b1_sc; c_raw = b1_raw; c_mf = b1_mf; c_sig = b1_sig; c_L = b1_L; c_x = b1_x;
+    } else if (b2_x >= 0 && abs(b2_x - w1_x) >= kMinPeakSep) {
+        c_sc = b2_sc; c_raw = b2_raw; c_mf = b2_mf; c_sig = b2_sig; c_L = b2_L; c_x = b2_x;
+    }
+    sm_sc[tx] = c_sc; sm_raw[tx] = c_raw; sm_mf[tx] = c_mf;
+    sm_sig[tx] = c_sig; sm_L[tx] = c_L; sm_x[tx] = c_x;
     __syncthreads();
 
     for (int off = kTileX / 2; off > 0; off >>= 1) {

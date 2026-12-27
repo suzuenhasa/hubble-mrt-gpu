@@ -121,9 +121,12 @@ struct MrtRunResult {
     double total_gpu_ms  = 0.0;
     double d2h_ms        = 0.0;
     // Exact CPU FP64 Oracle & Multi-Thread Benchmark
-    int    oracle_rays_checked   = 0;
-    int    oracle_len_mismatches = 0;
-    float  oracle_max_abs_err    = 0.0f;
+    int    oracle_rays_checked    = 0;
+    int    oracle_rays_equal_len  = 0;
+    int    oracle_rays_evaluated  = 0;
+    int    oracle_len_diff1       = 0;
+    int    oracle_len_mismatches  = 0;
+    float  oracle_max_abs_err     = 0.0f;
     double cpu_1t_est_ms         = 0.0;
     double cpu_8t_est_ms         = 0.0;
     double speedup_vs_1t         = 0.0;
@@ -137,10 +140,12 @@ struct MrtRunResult {
     std::vector<CurvedArcDetection> curved_arcs;
 };
 
-// Zero-disk STScI Public S3 FITS Range Streamer (streams ONLY target SCI + DQ HDUs!)
+// Zero-disk STScI Public S3 FITS Range Streamer + Local FITS Loader (loads ONLY target SCI + DQ HDUs!)
 bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out);
 bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts,
                              std::vector<HstImageHost>& out_chips, bool quiet = false, int range_threads = 4);
+bool load_hst_fits_local_multi(const std::string& fits_path, const std::vector<int>& sci_exts,
+                               std::vector<HstImageHost>& out_chips, bool quiet = false);
 
 // Pure-CUDA O(N^2 log N) Radix-4 Brady FRT + Exact Native Verification (default) & O(N^3) Exact MRT Oracle
 bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunResult& res);

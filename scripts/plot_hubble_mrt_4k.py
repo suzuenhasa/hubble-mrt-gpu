@@ -23,9 +23,18 @@ with open(os.path.join(OUT_DIR, "hubble_binned_img.bin"), "rb") as f:
     W, H = struct.unpack("<II", f.read(8))
     img = np.frombuffer(f.read(W * H * 4), dtype=np.float32).reshape(H, W)
 
-with open(os.path.join(OUT_DIR, "hubble_mrt_snr.bin"), "rb") as f:
-    P, n_th = struct.unpack("<II", f.read(8))
-    sino = np.frombuffer(f.read(P * n_th * 4), dtype=np.float32).reshape(P, n_th)
+sino = None
+P, n_th = 0, 0
+sino_path = os.path.join(OUT_DIR, "hubble_mrt_snr.bin")
+if os.path.exists(sino_path) and os.path.getsize(sino_path) > 8:
+    with open(sino_path, "rb") as f:
+        P, n_th = struct.unpack("<II", f.read(8))
+        raw = f.read(P * n_th * 4)
+        if len(raw) == P * n_th * 4 and P > 0 and n_th > 0:
+            sino = np.frombuffer(raw, dtype=np.float32).reshape(P, n_th)
+
+sust_path = os.path.join(OUT_DIR, "hubble_sustained_bench.json")
+sust_meta = json.load(open(sust_path)) if os.path.exists(sust_path) else None
 
 plt.rcParams.update({
     "figure.facecolor": "#0B0F17",
@@ -46,6 +55,20 @@ gs = gridspec.GridSpec(2, 2, height_ratios=[1.12, 1.0], width_ratios=[1.22, 1.0]
 benches = meta["benchmarks"]
 trails  = meta["trails"]
 brady_chip = meta.get("brady_sustained_chip", [])
+if not brady_chip and sust_meta:
+    by_bs = {}
+    nch = max(1, int(sust_meta.get("n_chips", 1)))
+    for rr in sust_meta.get("runs", []):
+        bs_k = int(rr["binsize"])
+        by_bs.setdefault(bs_k, {"binsize": bs_k})
+        comp_ms = (rr["preproc_ms"] + rr["radon_ms"] + rr["post_ms"]) / nch
+        if rr["mode"] == "brady_frt":
+            by_bs[bs_k]["gpu_compute_ms"] = comp_ms
+            by_bs[bs_k]["wall_ms"] = rr["wall_median_ms"] / nch
+        else:
+            by_bs[bs_k]["exact_gpu_compute_ms"] = comp_ms
+            by_bs[bs_k]["exact_wall_ms"] = rr["wall_median_ms"] / nch
+    brady_chip = [by_bs[b["binsize"]] for b in benches if b["binsize"] in by_bs and "gpu_compute_ms" in by_bs[b["binsize"]]]
 bp = next((b for b in benches if b["binsize"] == meta["primary_binsize"]), benches[0])
 brady_b4 = next((b for b in brady_chip if b["binsize"] == 4), None)
 brady_b2 = next((b for b in brady_chip if b["binsize"] == 2), None)
@@ -100,27 +123,46 @@ axA.set_title(f"A. Real Hubble ACS/WFC {meta['object']} ({meta['filter']}) — C
 axA.legend(loc="upper right", fontsize=8.1, framealpha=0.90, facecolor="#0F172A", edgecolor="#334155")
 
 # ============================================================================
-# Panel B: 2D Exact MRT SNR Sinogram
+# Panel B: 2D Exact MRT SNR Sinogram (or Brady FRT Candidate Map if Exact Sinogram Absent)
 # ============================================================================
 axB = fig.add_subplot(gs[0, 1])
-rho0 = P * 0.5 - 0.5
-sv_max = max(12.0, float(np.percentile(sino, 99.95)))
-imB = axB.imshow(sino, origin="lower", aspect="auto", cmap="inferno",
-                 extent=[0.0, 180.0, -rho0, P - 1 - rho0], vmin=-2.0, vmax=min(sv_max, 45.0))
-for idx, t in enumerate(conf_trails[:4]):
-    col = colors_t[idx % len(colors_t)]
-    axB.scatter([t["theta_deg"]], [t["rho_px"]], s=180, facecolors="none", edgecolors=col, linewidths=2.0, zorder=6)
-    axB.annotate(f"#{t['id']} ({t['snr']:.0f}σ)",
-                 xy=(t["theta_deg"], t["rho_px"]), xytext=(12, 10 if idx % 2 == 0 else -16),
-                 textcoords="offset points", fontsize=8.2, fontweight="bold", color=col,
-                 bbox=dict(boxstyle="round,pad=0.20", facecolor="#0B0F17", edgecolor=col, lw=0.8, alpha=0.92))
-
-cbarB = fig.colorbar(imB, ax=axB, fraction=0.036, pad=0.02)
-cbarB.set_label("MRT Detection SNR (σ)", fontsize=8.5)
-axB.set_xlabel("Projection Angle θ (degrees, Δθ = 0.5° exact MRT reference)")
-axB.set_ylabel("Offset ρ from Chip Center (binned pixels)")
-axB.set_title("B. Pure-CUDA Exact MRT Sinogram (IEEE-754 Radix nanmedian, binsize=2)",
-              fontsize=11.0, fontweight="bold", pad=8)
+if sino is not None:
+    rho0 = P * 0.5 - 0.5
+    sv_max = max(12.0, float(np.percentile(sino, 99.95)))
+    imB = axB.imshow(sino, origin="lower", aspect="auto", cmap="inferno",
+                     extent=[0.0, 180.0, -rho0, P - 1 - rho0], vmin=-2.0, vmax=min(sv_max, 45.0))
+    for idx, t in enumerate(conf_trails[:4]):
+        col = colors_t[idx % len(colors_t)]
+        axB.scatter([t["theta_deg"]], [t["rho_px"]], s=180, facecolors="none", edgecolors=col, linewidths=2.0, zorder=6)
+        axB.annotate(f"#{t['id']} ({t['snr']:.0f}σ)",
+                     xy=(t["theta_deg"], t["rho_px"]), xytext=(12, 10 if idx % 2 == 0 else -16),
+                     textcoords="offset points", fontsize=8.2, fontweight="bold", color=col,
+                     bbox=dict(boxstyle="round,pad=0.20", facecolor="#0B0F17", edgecolor=col, lw=0.8, alpha=0.92))
+    cbarB = fig.colorbar(imB, ax=axB, fraction=0.036, pad=0.02)
+    cbarB.set_label("MRT Detection SNR (σ)", fontsize=8.5)
+    axB.set_xlabel("Projection Angle θ (degrees, Δθ = 0.5° exact MRT reference)")
+    axB.set_ylabel("Offset ρ from Chip Center (binned pixels)")
+    axB.set_title(f"B. Pure-CUDA Exact MRT Sinogram (IEEE-754 Radix nanmedian, binsize={meta['primary_binsize']})",
+                  fontsize=11.0, fontweight="bold", pad=8)
+else:
+    for t in trails:
+        is_c = bool(t.get("confirmed", False))
+        axB.scatter([t["theta_deg"]], [t["rho_px"]],
+                    s=150 if is_c else 45,
+                    color="#38BDF8" if is_c else "#64748B",
+                    edgecolors="#FFFFFF" if is_c else "none",
+                    linewidths=1.4, zorder=6 if is_c else 3)
+        if is_c:
+            axB.annotate(f"#{t['id']} (ProfSNR={t['profile_snr']:.1f}σ)",
+                         xy=(t["theta_deg"], t["rho_px"]), xytext=(10, 8),
+                         textcoords="offset points", fontsize=8.2, fontweight="bold", color="#38BDF8",
+                         bbox=dict(boxstyle="round,pad=0.20", facecolor="#0B0F17", edgecolor="#38BDF8", lw=0.8))
+    axB.set_xlim(0.0, 180.0)
+    axB.grid(True, alpha=0.25, linestyle="--")
+    axB.set_xlabel("Projection Angle θ (degrees)")
+    axB.set_ylabel("Canonical Offset ρ from Chip Center (binned pixels)")
+    axB.set_title("B. v6 Brady FRT Candidate Map (run --exact-mrt for full 2D sinogram)",
+                  fontsize=10.8, fontweight="bold", pad=8)
 
 # ============================================================================
 # Panel C: Perpendicular Cross-Trail Profile Along Full Streak

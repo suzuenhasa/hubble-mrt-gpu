@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -73,6 +74,8 @@ static const CurlApi& curl_api() {
 constexpr int kOptUrl            = 10002;
 constexpr int kOptWriteData      = 10001;
 constexpr int kOptWriteFunction  = 20011;
+constexpr int kOptHeaderData     = 10029;
+constexpr int kOptHeaderFunction = 20079;
 constexpr int kOptRange          = 10007;
 constexpr int kOptUserAgent      = 10018;
 constexpr int kOptFollowLocation = 52;
@@ -81,6 +84,32 @@ constexpr int kOptConnectTimeout = 78;
 constexpr int kOptNoSignal       = 99;
 constexpr int kOptTcpKeepAlive   = 213;
 constexpr int kInfoResponseCode  = 0x200002;
+
+struct HeaderParseState {
+    uint64_t total_size = 0;
+};
+
+static size_t header_cb(char* buffer, size_t size, size_t nitems, void* ud) {
+    size_t n = size * nitems;
+    auto* st = static_cast<HeaderParseState*>(ud);
+    // Parse "Content-Range: bytes start-end/TOTAL" (or "*/TOTAL")
+    if (n >= 14) {
+        std::string line(buffer, n);
+        std::string low = line;
+        for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (low.rfind("content-range:", 0) == 0) {
+            size_t sl = line.find('/');
+            if (sl != std::string::npos) {
+                const char* p = line.c_str() + sl + 1;
+                while (*p == ' ') ++p;
+                if (*p >= '0' && *p <= '9') {
+                    st->total_size = static_cast<uint64_t>(std::strtoull(p, nullptr, 10));
+                }
+            }
+        }
+    }
+    return n;
+}
 
 static size_t write_vec_cb(void* ptr, size_t size, size_t nmemb, void* ud) {
     auto* v = static_cast<std::vector<uint8_t>*>(ud);
@@ -103,21 +132,26 @@ static void* get_thread_curl() {
 }
 
 static bool http_range(void* curl, const std::string& url, uint64_t off, uint64_t len,
-                       std::vector<uint8_t>& out, int retries = 3)
+                       std::vector<uint8_t>& out, int retries = 3,
+                       long* out_http_code = nullptr, uint64_t* out_total_size = nullptr)
 {
     const auto& C = curl_api();
     char rhdr[64];
     std::snprintf(rhdr, sizeof(rhdr), "%llu-%llu",
                   static_cast<unsigned long long>(off),
                   static_cast<unsigned long long>(off + len - 1));
+    if (out_http_code) *out_http_code = 0;
     for (int a = 0; a < retries; ++a) {
         out.clear();
         out.reserve(static_cast<size_t>(len));
+        HeaderParseState hst;
         C.easy_reset(curl);
         C.easy_setopt(curl, kOptUrl, url.c_str());
         C.easy_setopt(curl, kOptRange, rhdr);
         C.easy_setopt(curl, kOptWriteFunction, reinterpret_cast<void*>(write_vec_cb));
         C.easy_setopt(curl, kOptWriteData, &out);
+        C.easy_setopt(curl, kOptHeaderFunction, reinterpret_cast<void*>(header_cb));
+        C.easy_setopt(curl, kOptHeaderData, &hst);
         C.easy_setopt(curl, kOptFollowLocation, 1L);
         C.easy_setopt(curl, kOptTimeout, 90L);
         C.easy_setopt(curl, kOptConnectTimeout, 15L);
@@ -127,6 +161,8 @@ static bool http_range(void* curl, const std::string& url, uint64_t off, uint64_
         int res = C.easy_perform(curl);
         long code = 0;
         C.easy_getinfo(curl, kInfoResponseCode, &code);
+        if (out_http_code) *out_http_code = code;
+        if (out_total_size && hst.total_size > 0) *out_total_size = hst.total_size;
         if (res == 0 && (code == 206 || code == 200)) return true;
         if (res == 0 && (code == 404 || code == 403 || code == 416)) return false; // fast-fail on missing/out-of-range
         std::this_thread::sleep_for(std::chrono::milliseconds(250 * (1 << a)));
@@ -201,14 +237,72 @@ static bool is_preserved_wcs_card(const std::string& k) {
         k == "COMMENT" || k == "HISTORY" || k == "END") {
         return false;
     }
-    // Preserve all WCS, SIP, distortion, and pointing geometry cards verbatim
+    // Preserve self-contained TAN-SIP WCS & pointing metadata cards verbatim.
+    // Intentionally OMIT external lookup-table distortion references (CPDIS*, DP*, D2IM*) because
+    // standalone trail masks do not embed external WCSDVARR/D2IMARR table extensions; retaining
+    // dangling table references causes Astropy WCS warnings/errors on load.
     return (k.rfind("CTYPE", 0) == 0 || k.rfind("CRPIX", 0) == 0 || k.rfind("CRVAL", 0) == 0 ||
-            k.rfind("CD", 0) == 0    || k.rfind("CUNIT", 0) == 0 || k.rfind("WCS", 0) == 0   ||
-            k.rfind("LTV", 0) == 0   || k.rfind("LTM", 0) == 0   || k.rfind("A_", 0) == 0    ||
-            k.rfind("B_", 0) == 0    || k.rfind("AP_", 0) == 0   || k.rfind("BP_", 0) == 0   ||
-            k.rfind("CPDIS", 0) == 0 || k.rfind("DP", 0) == 0    || k.rfind("D2IM", 0) == 0  ||
-            k == "RADESYS" || k == "EQUINOX" || k == "ORIENTAT" || k == "PA_APER" ||
-            k == "VAFACTOR" || k == "CCDCHIP" || k == "RA_APER" || k == "DEC_APER");
+            k.rfind("CD", 0) == 0    || k.rfind("CUNIT", 0) == 0 || k == "WCSNAME"           ||
+            k == "WCSAXES"           || k.rfind("LTV", 0) == 0   || k.rfind("LTM", 0) == 0   ||
+            k.rfind("A_", 0) == 0    || k.rfind("B_", 0) == 0    || k.rfind("AP_", 0) == 0   ||
+            k.rfind("BP_", 0) == 0   || k == "RADESYS"           || k == "EQUINOX"           ||
+            k == "ORIENTAT"          || k == "PA_APER"           || k == "VAFACTOR"          ||
+            k == "CCDCHIP"           || k == "RA_APER"           || k == "DEC_APER");
+}
+
+struct PrimaryMeta {
+    std::string filt1, filt2, filt_single, instrume, detector, obj_name, date_obs, expflag, scan_typ;
+    bool   mtflag    = false;
+    double exptime_s = 0.0;
+    double ra_targ   = 0.0;
+    double dec_targ  = 0.0;
+};
+
+static bool parse_header_chunk(
+    const uint8_t* data, size_t len, uint64_t scan_off, int h,
+    HduInfo& hi, int& pcount, int& gcount, PrimaryMeta& pm)
+{
+    for (size_t b = 0; b + 2880 <= len; b += 2880) {
+        for (size_t c = 0; c < 2880; c += 80) {
+            const char* card = reinterpret_cast<const char*>(data + b + c);
+            if (std::memcmp(card, "END     ", 8) == 0) {
+                hi.hdr_bytes = scan_off + b + 2880;
+                return true;
+            }
+            std::string k(card, 8);
+            while (!k.empty() && k.back() == ' ') k.pop_back();
+            if (k == "BITPIX")  hi.bitpix = std::atoi(trim_fits_val(card).c_str());
+            else if (k == "NAXIS")  hi.naxis = std::atoi(trim_fits_val(card).c_str());
+            else if (k == "NAXIS1") hi.naxis1 = std::atoi(trim_fits_val(card).c_str());
+            else if (k == "NAXIS2") hi.naxis2 = std::atoi(trim_fits_val(card).c_str());
+            else if (k == "PCOUNT") pcount = std::atoi(trim_fits_val(card).c_str());
+            else if (k == "GCOUNT") gcount = std::atoi(trim_fits_val(card).c_str());
+            else if (k == "EXTNAME") hi.extname = trim_fits_val(card);
+            else if (k == "EXTVER")  hi.extver = std::atoi(trim_fits_val(card).c_str());
+            else if (h == 0 && k == "INSTRUME") pm.instrume = trim_fits_val(card);
+            else if (h == 0 && k == "DETECTOR") pm.detector = trim_fits_val(card);
+            else if (h == 0 && k == "TARGNAME") pm.obj_name = trim_fits_val(card);
+            else if (h == 0 && k == "FILTER1")  pm.filt1 = trim_fits_val(card);
+            else if (h == 0 && k == "FILTER2")  pm.filt2 = trim_fits_val(card);
+            else if (h == 0 && k == "FILTER")   pm.filt_single = trim_fits_val(card);
+            else if (h == 0 && k == "DATE-OBS") pm.date_obs = trim_fits_val(card);
+            else if (h == 0 && k == "MTFLAG")   pm.mtflag = (trim_fits_val(card) == "T");
+            else if (h == 0 && k == "EXPFLAG")  pm.expflag = trim_fits_val(card);
+            else if (h == 0 && k == "SCAN_TYP") pm.scan_typ = trim_fits_val(card);
+            else if (h == 0 && k == "EXPTIME")  pm.exptime_s = std::atof(trim_fits_val(card).c_str());
+            else if (h == 0 && k == "RA_TARG")  pm.ra_targ = std::atof(trim_fits_val(card).c_str());
+            else if (h == 0 && k == "DEC_TARG") pm.dec_targ = std::atof(trim_fits_val(card).c_str());
+            if (is_preserved_wcs_card(k)) hi.wcs_cards.emplace_back(card, 80);
+        }
+    }
+    return false;
+}
+
+static std::string compose_filter_name(const PrimaryMeta& pm) {
+    if (!pm.filt_single.empty()) return pm.filt_single;
+    if (pm.filt1.find("CLEAR") != std::string::npos) return pm.filt2;
+    if (pm.filt2.find("CLEAR") != std::string::npos) return pm.filt1;
+    return pm.filt1 + (pm.filt2.empty() ? "" : "+" + pm.filt2);
 }
 
 } // namespace
@@ -228,14 +322,16 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
 
     std::vector<HduInfo> hdus;
     uint64_t off = 0;
-    std::string filt1, filt2, filt_single, instrume, detector, obj_name, date_obs, expflag, scan_typ;
-    bool mtflag = false;
-    double exptime_s = 0.0, ra_targ = 0.0, dec_targ = 0.0;
+    uint64_t known_file_size = 0;
+    PrimaryMeta pm;
     uint64_t hdr_streamed = 0;
 
     if (!quiet) std::printf("[s3-hst] Peeking FITS HDU table via HTTP Range (%s, zero disk)...\n", dataset.c_str());
     for (int h = 0; h <= max_ext; ++h) {
-        std::vector<uint8_t> blk;
+        // If Content-Range already proved exact EOF right after HDU 3, stop cleanly (genuine 1-chip FITS!)
+        if (h >= 4 && hdus.size() >= 4 && known_file_size > 0 && off >= known_file_size) {
+            break;
+        }
         HduInfo hi;
         hi.index   = h;
         hi.hdr_off = off;
@@ -247,53 +343,31 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
 
         while (!found_end && scan_off < kMaxHdr) {
             std::vector<uint8_t> part;
-            if (!http_range(curl, s3_url, off + scan_off, kChunk, part) || part.size() < 2880) {
-                // Gracefully support 1-chip FITS files (only HDUs 0..3 present) if chip 1 already found
-                if (h >= 4 && hdus.size() >= 4) { found_end = false; break; }
-                if (!quiet) std::fprintf(stderr, "[s3-hst] Failed reading HDU %d header at offset %llu (%s)\n",
-                                         h, static_cast<unsigned long long>(off + scan_off), dataset.c_str());
+            long http_code = 0;
+            uint64_t cr_total = 0;
+            bool ok_req = http_range(curl, s3_url, off + scan_off, kChunk, part, 3, &http_code, &cr_total);
+            if (cr_total > 0) known_file_size = cr_total;
+            if (!ok_req || part.size() < 2880) {
+                // Only treat missing HDU 4+ as a genuine 1-chip FITS when EOF is proven
+                // (HTTP 416 Range Not Satisfiable at start of HDU, or offset >= Content-Range total size).
+                // Never mask a transient HTTP 5xx/timeout/truncation as a valid 1-chip exposure!
+                bool proven_eof = (h >= 4 && hdus.size() >= 4 && scan_off == 0 &&
+                                   (http_code == 416 || (known_file_size > 0 && off >= known_file_size)));
+                if (proven_eof) { found_end = false; break; }
+                if (!quiet) std::fprintf(stderr, "[s3-hst] Failed reading HDU %d header at offset %llu (http=%ld, total=%llu, %s)\n",
+                                         h, static_cast<unsigned long long>(off + scan_off), http_code,
+                                         static_cast<unsigned long long>(known_file_size), dataset.c_str());
                 return false;
             }
             hdr_streamed += part.size();
-            for (size_t b = 0; b + 2880 <= part.size() && !found_end; b += 2880) {
-                for (size_t c = 0; c < 2880; c += 80) {
-                    const char* card = reinterpret_cast<const char*>(part.data() + b + c);
-                    if (std::memcmp(card, "END     ", 8) == 0) {
-                        hi.hdr_bytes = scan_off + b + 2880;
-                        found_end = true;
-                        break;
-                    }
-                    std::string k(card, 8);
-                    while (!k.empty() && k.back() == ' ') k.pop_back();
-                    if (k == "BITPIX")  hi.bitpix = std::atoi(trim_fits_val(card).c_str());
-                    else if (k == "NAXIS")  hi.naxis = std::atoi(trim_fits_val(card).c_str());
-                    else if (k == "NAXIS1") hi.naxis1 = std::atoi(trim_fits_val(card).c_str());
-                    else if (k == "NAXIS2") hi.naxis2 = std::atoi(trim_fits_val(card).c_str());
-                    else if (k == "PCOUNT") pcount = std::atoi(trim_fits_val(card).c_str());
-                    else if (k == "GCOUNT") gcount = std::atoi(trim_fits_val(card).c_str());
-                    else if (k == "EXTNAME") hi.extname = trim_fits_val(card);
-                    else if (k == "EXTVER")  hi.extver = std::atoi(trim_fits_val(card).c_str());
-                    else if (h == 0 && k == "INSTRUME") instrume = trim_fits_val(card);
-                    else if (h == 0 && k == "DETECTOR") detector = trim_fits_val(card);
-                    else if (h == 0 && k == "TARGNAME") obj_name = trim_fits_val(card);
-                    else if (h == 0 && k == "FILTER1")  filt1 = trim_fits_val(card);
-                    else if (h == 0 && k == "FILTER2")  filt2 = trim_fits_val(card);
-                    else if (h == 0 && k == "FILTER")   filt_single = trim_fits_val(card);
-                    else if (h == 0 && k == "DATE-OBS") date_obs = trim_fits_val(card);
-                    else if (h == 0 && k == "MTFLAG")   mtflag = (trim_fits_val(card) == "T");
-                    else if (h == 0 && k == "EXPFLAG")  expflag = trim_fits_val(card);
-                    else if (h == 0 && k == "SCAN_TYP") scan_typ = trim_fits_val(card);
-                    else if (h == 0 && k == "EXPTIME")  exptime_s = std::atof(trim_fits_val(card).c_str());
-                    else if (h == 0 && k == "RA_TARG")  ra_targ = std::atof(trim_fits_val(card).c_str());
-                    else if (h == 0 && k == "DEC_TARG") dec_targ = std::atof(trim_fits_val(card).c_str());
-                    if (is_preserved_wcs_card(k)) hi.wcs_cards.emplace_back(card, 80);
-                }
-            }
+            found_end = parse_header_chunk(part.data(), part.size(), scan_off, h, hi, pcount, gcount, pm);
             scan_off += part.size();
         }
         if (!found_end) {
-            if (h >= 4 && hdus.size() >= 4) break; // 1-chip FITS file ended cleanly after HDU 3
-            if (!quiet) std::fprintf(stderr, "[s3-hst] HDU %d header > %llu bytes (%s)\n",
+            bool proven_eof = (h >= 4 && hdus.size() >= 4 && scan_off == 0 &&
+                               (known_file_size > 0 && off >= known_file_size));
+            if (proven_eof) break;
+            if (!quiet) std::fprintf(stderr, "[s3-hst] HDU %d header incomplete or > %llu bytes (%s)\n",
                                      h, static_cast<unsigned long long>(kMaxHdr), dataset.c_str());
             return false;
         }
@@ -308,18 +382,14 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
         off = hdus.back().data_off + data_pad;
     }
 
-    std::string filter_name;
-    if (!filt_single.empty()) filter_name = filt_single;
-    else if (filt1.find("CLEAR") != std::string::npos) filter_name = filt2;
-    else if (filt2.find("CLEAR") != std::string::npos) filter_name = filt1;
-    else filter_name = filt1 + (filt2.empty() ? "" : "+" + filt2);
-    std::string inst_full = instrume + (detector.empty() ? "" : "/" + detector);
+    std::string filter_name = compose_filter_name(pm);
+    std::string inst_full = pm.instrume + (pm.detector.empty() ? "" : "/" + pm.detector);
 
     for (size_t ci = 0; ci < sci_exts.size(); ++ci) {
         int sci_ext = sci_exts[ci];
         int dq_ext  = sci_ext + 2;
         if (dq_ext >= static_cast<int>(hdus.size())) {
-            if (!out_chips.empty()) continue; // 1-chip exposure already loaded
+            if (!out_chips.empty()) continue; // Proven 1-chip exposure already loaded
             return false;
         }
         const HduInfo& h_sci = hdus[sci_ext];
@@ -334,19 +404,19 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
         out.url              = s3_url;
         out.dataset          = dataset;
         out.instrument       = inst_full;
-        out.object_name      = obj_name;
+        out.object_name      = pm.obj_name;
         out.filter_name      = filter_name;
-        out.date_obs         = date_obs;
-        out.expflag          = expflag;
-        out.scan_typ         = scan_typ;
-        out.mtflag           = mtflag;
+        out.date_obs         = pm.date_obs;
+        out.expflag          = pm.expflag;
+        out.scan_typ         = pm.scan_typ;
+        out.mtflag           = pm.mtflag;
         out.sci_ext          = sci_ext;
-        out.exptime_s        = exptime_s;
-        out.ra_targ          = ra_targ;
-        out.dec_targ         = dec_targ;
+        out.exptime_s        = pm.exptime_s;
+        out.ra_targ          = pm.ra_targ;
+        out.dec_targ         = pm.dec_targ;
         out.width            = h_sci.naxis1;
         out.height           = h_sci.naxis2;
-        out.file_total_bytes = off;
+        out.file_total_bytes = (known_file_size > 0) ? known_file_size : off;
         out.wcs_cards        = h_sci.wcs_cards;
         out.bytes_streamed   = (ci == 0) ? hdr_streamed : 0ULL;
 
@@ -381,6 +451,112 @@ bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out
     if (!stream_hst_acs_s3_multi(s3_url, {sci_ext}, chips) || chips.empty()) return false;
     out = std::move(chips[0]);
     return true;
+}
+
+bool load_hst_fits_local_multi(const std::string& fits_path, const std::vector<int>& sci_exts,
+                               std::vector<HstImageHost>& out_chips, bool quiet) {
+    out_chips.clear();
+    if (sci_exts.empty()) return false;
+    double t0 = now_ms();
+    std::ifstream f(fits_path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        if (!quiet) std::fprintf(stderr, "[fits-local] Cannot open FITS file: %s\n", fits_path.c_str());
+        return false;
+    }
+    uint64_t file_size = static_cast<uint64_t>(f.tellg());
+    f.seekg(0, std::ios::beg);
+
+    size_t sl = fits_path.rfind('/');
+    std::string dataset = (sl != std::string::npos) ? fits_path.substr(sl + 1) : fits_path;
+    int max_ext = 0;
+    for (int e : sci_exts) max_ext = std::max(max_ext, e + 2);
+
+    std::vector<HduInfo> hdus;
+    uint64_t off = 0, hdr_read = 0;
+    PrimaryMeta pm;
+    constexpr uint64_t kMaxHdr = 288000;
+
+    for (int h = 0; h <= max_ext; ++h) {
+        if (off >= file_size) {
+            if (h >= 4 && hdus.size() >= 4) break; // Proven EOF on 1-chip FITS
+            return false;
+        }
+        HduInfo hi;
+        hi.index   = h;
+        hi.hdr_off = off;
+        bool found_end = false;
+        int pcount = 0, gcount = 1;
+        uint64_t scan_off = 0;
+        std::vector<uint8_t> blk(2880);
+        while (!found_end && scan_off < kMaxHdr && off + scan_off + 2880 <= file_size) {
+            f.seekg(static_cast<std::streamoff>(off + scan_off), std::ios::beg);
+            if (!f.read(reinterpret_cast<char*>(blk.data()), 2880)) return false;
+            hdr_read += 2880;
+            found_end = parse_header_chunk(blk.data(), 2880, scan_off, h, hi, pcount, gcount, pm);
+            scan_off += 2880;
+        }
+        if (!found_end) return false;
+        uint64_t nelem = (hi.naxis == 0) ? 0ULL :
+                         (hi.naxis == 1 ? static_cast<uint64_t>(hi.naxis1)
+                                        : static_cast<uint64_t>(hi.naxis1) * static_cast<uint64_t>(hi.naxis2));
+        hi.data_off   = off + hi.hdr_bytes;
+        hi.data_bytes = static_cast<uint64_t>(std::abs(hi.bitpix) / 8) *
+                        static_cast<uint64_t>(gcount) * (static_cast<uint64_t>(pcount) + nelem);
+        uint64_t data_pad = ((hi.data_bytes + 2879ULL) / 2880ULL) * 2880ULL;
+        hdus.push_back(std::move(hi));
+        off = hdus.back().data_off + data_pad;
+    }
+
+    std::string filter_name = compose_filter_name(pm);
+    std::string inst_full = pm.instrume + (pm.detector.empty() ? "" : "/" + pm.detector);
+
+    for (size_t ci = 0; ci < sci_exts.size(); ++ci) {
+        int sci_ext = sci_exts[ci];
+        int dq_ext  = sci_ext + 2;
+        if (dq_ext >= static_cast<int>(hdus.size())) {
+            if (!out_chips.empty()) continue;
+            return false;
+        }
+        const HduInfo& h_sci = hdus[sci_ext];
+        const HduInfo& h_dq  = hdus[dq_ext];
+        if (h_sci.extname != "SCI" || h_dq.extname != "DQ" ||
+            h_sci.bitpix != -32 || h_dq.bitpix != 16 || h_sci.naxis1 <= 0 || h_sci.naxis2 <= 0) {
+            if (!out_chips.empty()) continue;
+            return false;
+        }
+        HstImageHost out;
+        out.url              = fits_path;
+        out.dataset          = dataset;
+        out.instrument       = inst_full;
+        out.object_name      = pm.obj_name;
+        out.filter_name      = filter_name;
+        out.date_obs         = pm.date_obs;
+        out.expflag          = pm.expflag;
+        out.scan_typ         = pm.scan_typ;
+        out.mtflag           = pm.mtflag;
+        out.sci_ext          = sci_ext;
+        out.exptime_s        = pm.exptime_s;
+        out.ra_targ          = pm.ra_targ;
+        out.dec_targ         = pm.dec_targ;
+        out.width            = h_sci.naxis1;
+        out.height           = h_sci.naxis2;
+        out.file_total_bytes = file_size;
+        out.wcs_cards        = h_sci.wcs_cards;
+        out.bytes_streamed   = (ci == 0) ? hdr_read : 0ULL;
+
+        out.raw_sci_be.resize(static_cast<size_t>(h_sci.data_bytes));
+        f.seekg(static_cast<std::streamoff>(h_sci.data_off), std::ios::beg);
+        if (!f.read(reinterpret_cast<char*>(out.raw_sci_be.data()), static_cast<std::streamsize>(h_sci.data_bytes))) return false;
+        out.raw_dq_be.resize(static_cast<size_t>(h_dq.data_bytes));
+        f.seekg(static_cast<std::streamoff>(h_dq.data_off), std::ios::beg);
+        if (!f.read(reinterpret_cast<char*>(out.raw_dq_be.data()), static_cast<std::streamsize>(h_dq.data_bytes))) return false;
+        out.bytes_streamed += out.raw_sci_be.size() + out.raw_dq_be.size();
+        const size_t npix = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
+        if (out.raw_sci_be.size() < npix * 4 || out.raw_dq_be.size() < npix * 2) return false;
+        out.stream_ms = now_ms() - t0;
+        out_chips.push_back(std::move(out));
+    }
+    return !out_chips.empty();
 }
 
 } // namespace hubblemrt

@@ -673,6 +673,7 @@ __global__ void gpu_trail_segments_kernel(
     }
     smem_bitonic_sort_f32(s_buf, 256, tid, 128);
     float in_med = s_buf[in_cnt >> 1];
+    __syncthreads();
 
     // Step 3: Outer baseline median & MAD sigma (sgn in {-1, +1}, d in [outer_lo..outer_hi] step 3)
     if (tid == 0) s_cnt = 0;

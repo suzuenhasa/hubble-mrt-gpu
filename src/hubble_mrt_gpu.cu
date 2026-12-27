@@ -902,12 +902,13 @@ static void fit_1d_gaussian_profile_host(
     }
     double sig = std::clamp(static_cast<double>(w_hm) / 2.35482, 1.0, 25.0);
 
-    // 2. Damped Levenberg-Marquardt 4-parameter Gaussian fit
+    // 2. Damped Levenberg-Marquardt 4-parameter Gaussian fit (lower sigma floor 0.25 px so narrow CRs are not clipped at 1.41 px!)
+    constexpr double kMinSigmaPx = 0.25;
     double p[4] = {bg, amp, d0, sig};
     double lambda = 1e-2;
     auto eval_cost = [&](const double q[4]) {
         double cost = 0.0;
-        double inv_s = 1.0 / std::max(0.5, q[3]);
+        double inv_s = 1.0 / std::max(kMinSigmaPx, q[3]);
         for (int di = 0; di < kProfN; ++di) {
             if (!std::isfinite(prof[di])) continue;
             double z = (static_cast<double>(di - kHalfD) - q[2]) * inv_s;
@@ -919,7 +920,7 @@ static void fit_1d_gaussian_profile_host(
     double cur_cost = eval_cost(p);
     for (int it = 0; it < 30; ++it) {
         double H_mat[4][4] = {}, g_vec[4] = {};
-        double inv_s = 1.0 / std::max(0.5, p[3]);
+        double inv_s = 1.0 / std::max(kMinSigmaPx, p[3]);
         for (int di = 0; di < kProfN; ++di) {
             if (!std::isfinite(prof[di])) continue;
             double x = static_cast<double>(di - kHalfD) - p[2];
@@ -944,7 +945,7 @@ static void fit_1d_gaussian_profile_host(
             p[0] + sol[0],
             std::max(0.0, p[1] + sol[1]),
             std::clamp(p[2] + sol[2], -16.0, 16.0),
-            std::clamp(p[3] + sol[3], 0.6, 40.0)
+            std::clamp(p[3] + sol[3], kMinSigmaPx, 40.0)
         };
         double nc = eval_cost(cand);
         if (nc < cur_cost) {
@@ -962,7 +963,7 @@ static void fit_1d_gaussian_profile_host(
     bg_resid.reserve(kProfN);
     double fit_ss = 0.0;
     int fit_n = 0;
-    double inv_s = 1.0 / std::max(0.6, p[3]);
+    double inv_s = 1.0 / std::max(kMinSigmaPx, p[3]);
     for (int di = 0; di < kProfN; ++di) {
         if (!std::isfinite(prof[di])) continue;
         double d = static_cast<double>(di - kHalfD) - p[2];
@@ -986,11 +987,49 @@ static void fit_1d_gaussian_profile_host(
     td.fit_rms        = static_cast<float>(std::sqrt(fit_ss / std::max(1, fit_n)));
     td.peak_flux      = td.gauss_amp;
 
-    td.x0_full = static_cast<float>(std::clamp(td.x0_full + p[2] * nx, 0.0, static_cast<double>(W - 1)));
-    td.y0_full = static_cast<float>(std::clamp(td.y0_full + p[2] * ny, 0.0, static_cast<double>(H - 1)));
-    td.x1_full = static_cast<float>(std::clamp(td.x1_full + p[2] * nx, 0.0, static_cast<double>(W - 1)));
-    td.y1_full = static_cast<float>(std::clamp(td.y1_full + p[2] * ny, 0.0, static_cast<double>(H - 1)));
-    td.rho_px += static_cast<float>(p[2] / static_cast<double>(bs));
+    // Canonical signed Radon geometry update:
+    // Translate the infinite line along the profile normal (nx, ny) by p[2] native pixels,
+    // re-intersect with the native detector rectangle [0, W-1] x [0, H-1] along the canonical
+    // Radon tangent (sin(th), cos(th)), and recompute binned endpoints + signed rho_px from
+    // the single canonical Radon normal (cos(th), -sin(th))!
+    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+    double th_rad = static_cast<double>(td.theta_deg) * kDeg2Rad;
+    double rn_x   =  std::cos(th_rad);
+    double rn_y   = -std::sin(th_rad);
+    double rt_x   =  std::sin(th_rad);
+    double rt_y   =  std::cos(th_rad);
+
+    double mx = 0.5 * (static_cast<double>(td.x0_full) + static_cast<double>(td.x1_full)) + p[2] * nx;
+    double my = 0.5 * (static_cast<double>(td.y0_full) + static_cast<double>(td.y1_full)) + p[2] * ny;
+    double tmin = -1e18, tmax = 1e18;
+    auto clip_rect = [&](double coord, double dir, double lim) -> bool {
+        if (std::fabs(dir) < 1e-12) return (coord >= 0.0 && coord <= lim);
+        double a = (0.0 - coord) / dir, b = (lim - coord) / dir;
+        if (a > b) std::swap(a, b);
+        if (a > tmin) tmin = a;
+        if (b < tmax) tmax = b;
+        return tmin <= tmax;
+    };
+    if (clip_rect(mx, rt_x, static_cast<double>(W - 1)) &&
+        clip_rect(my, rt_y, static_cast<double>(H - 1))) {
+        td.x0_full     = static_cast<float>(mx + tmin * rt_x);
+        td.y0_full     = static_cast<float>(my + tmin * rt_y);
+        td.x1_full     = static_cast<float>(mx + tmax * rt_x);
+        td.y1_full     = static_cast<float>(my + tmax * rt_y);
+        td.len_full_px = static_cast<float>(std::hypot(td.x1_full - td.x0_full, td.y1_full - td.y0_full));
+    } else {
+        td.len_full_px = 0.0f;
+    }
+    double inv_bs = 1.0 / static_cast<double>(std::max(1, bs));
+    td.x0_bin = static_cast<float>(td.x0_full * inv_bs);
+    td.y0_bin = static_cast<float>(td.y0_full * inv_bs);
+    td.x1_bin = static_cast<float>(td.x1_full * inv_bs);
+    td.y1_bin = static_cast<float>(td.y1_full * inv_bs);
+    double cx_b = static_cast<double>(W / std::max(1, bs)) * 0.5 - 0.5;
+    double cy_b = static_cast<double>(H / std::max(1, bs)) * 0.5 - 0.5;
+    double mx_b = 0.5 * (static_cast<double>(td.x0_full) + static_cast<double>(td.x1_full)) * inv_bs;
+    double my_b = 0.5 * (static_cast<double>(td.y0_full) + static_cast<double>(td.y1_full)) * inv_bs;
+    td.rho_px   = static_cast<float>((mx_b - cx_b) * rn_x + (my_b - cy_b) * rn_y);
 
     float pre_mx = 0.5f * (td.x0_full + td.x1_full);
     float pre_my = 0.5f * (td.y0_full + td.y1_full);
@@ -1468,9 +1507,14 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
             finalize_trail_from_gpu_segments(img, cfg.max_width_px, false,
                                              res.psf_n_stars, res.psf_coh_e, res.psf_coh_theta,
                                              souts.data() + static_cast<size_t>(i) * 10, cands[i]);
-            if (cands[i].confirmed || cands[i].persistence >= 0.45f || cands[i].snr >= 12.0f) {
+        }
+        // Always emit ALL confirmed detections first before capping diagnostic unconfirmed candidates!
+        for (int i = 0; i < n_cands; ++i) {
+            if (cands[i].confirmed) res.trails.push_back(cands[i]);
+        }
+        for (int i = 0; i < n_cands && res.trails.size() < 10; ++i) {
+            if (!cands[i].confirmed && (cands[i].persistence >= 0.45f || cands[i].snr >= 12.0f)) {
                 res.trails.push_back(cands[i]);
-                if (res.trails.size() >= 10) break;
             }
         }
     }
@@ -1555,12 +1599,22 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
     constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
     const int n_bench_angles = 8;
     int step_t = std::max(1, n_theta / n_bench_angles);
-    int checked = 0, len_mism = 0;
+    int checked = 0, eq_len = 0, evaluated = 0, len_diff1 = 0, len_mism = 0;
     float max_err = 0.0f;
 
+    // Include 4 uniform + 4 deterministic pseudo-random angles so cardinal/non-cardinal rays are both verified
+    std::vector<int> oracle_angles;
+    for (int bi = 0; bi < 4; ++bi) oracle_angles.push_back((bi * step_t) % n_theta);
+    uint32_t rng = 0x517CC1B7u;
+    for (int ri = 0; ri < 4; ++ri) {
+        rng = rng * 1664525u + 1013904223u;
+        int th = static_cast<int>((rng >> 8) % static_cast<uint32_t>(std::max(1, n_theta)));
+        oracle_angles.push_back(th);
+    }
+
     double t_c1 = now_ms();
-    for (int bi = 0; bi < 4; ++bi) {
-        int th = (bi * step_t) % n_theta;
+    for (size_t oi = 0; oi < oracle_angles.size(); ++oi) {
+        int th = oracle_angles[oi];
         double a = static_cast<double>(th) * static_cast<double>(cfg.dtheta_deg) * kDeg2Rad;
         for (int col = 0; col < P; ++col) {
             float ref_m = 0.0f; int ref_l = 0;
@@ -1569,8 +1623,12 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
                 int g_l = res.mrt_len[static_cast<size_t>(col) * n_theta + th];
                 float g_m = res.mrt_sino[static_cast<size_t>(col) * n_theta + th];
                 ++checked;
-                if (std::abs(g_l - ref_l) > 1) ++len_mism;
-                if (ref_l >= cfg.min_length && g_l == ref_l && std::isfinite(ref_m) && std::isfinite(g_m)) {
+                int dl = std::abs(g_l - ref_l);
+                if (dl == 0) ++eq_len;
+                else if (dl == 1) ++len_diff1;
+                else ++len_mism;
+                if (ref_l >= cfg.min_length && dl == 0 && std::isfinite(ref_m) && std::isfinite(g_m)) {
+                    ++evaluated;
                     float e = std::fabs(ref_m - g_m);
                     if (e > max_err) max_err = e;
                 }
@@ -1600,9 +1658,12 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
     double ms_c8_slice = now_ms() - t_c8;
 
     res.oracle_rays_checked   = checked;
+    res.oracle_rays_equal_len = eq_len;
+    res.oracle_rays_evaluated = evaluated;
+    res.oracle_len_diff1      = len_diff1;
     res.oracle_len_mismatches = len_mism;
     res.oracle_max_abs_err    = max_err;
-    res.cpu_1t_est_ms         = ms_c1_slice * (static_cast<double>(n_theta) / 4.0);
+    res.cpu_1t_est_ms         = ms_c1_slice * (static_cast<double>(n_theta) / static_cast<double>(oracle_angles.size()));
     res.cpu_8t_est_ms         = ms_c8_slice * (static_cast<double>(n_theta) / static_cast<double>(n_bench_angles));
     res.speedup_vs_1t         = (res.mrt_gpu_ms > 0.0) ? (res.cpu_1t_est_ms / res.mrt_gpu_ms) : 0.0;
     res.speedup_vs_8t         = (res.mrt_gpu_ms > 0.0) ? (res.cpu_8t_est_ms / res.mrt_gpu_ms) : 0.0;
@@ -1863,9 +1924,14 @@ bool run_hubble_brady_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunR
             finalize_trail_from_gpu_segments(img, cfg.max_width_px, true,
                                              res.psf_n_stars, res.psf_coh_e, res.psf_coh_theta,
                                              souts.data() + static_cast<size_t>(i) * 10, cands[i]);
-            if (cands[i].confirmed || cands[i].persistence >= 0.45f || std::max(cands[i].snr, cands[i].mf_snr) >= 12.0f) {
+        }
+        // Always emit ALL confirmed detections first before capping diagnostic unconfirmed candidates!
+        for (int i = 0; i < n_cands; ++i) {
+            if (cands[i].confirmed) res.trails.push_back(cands[i]);
+        }
+        for (int i = 0; i < n_cands && res.trails.size() < 10; ++i) {
+            if (!cands[i].confirmed && (cands[i].persistence >= 0.45f || std::max(cands[i].snr, cands[i].mf_snr) >= 12.0f)) {
                 res.trails.push_back(cands[i]);
-                if (res.trails.size() >= 10) break;
             }
         }
     }

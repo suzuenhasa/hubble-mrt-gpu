@@ -16,10 +16,73 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
 using namespace hubblemrt;
+
+static bool is_complete_json_object(const std::string& line) {
+    size_t a = line.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos || line[a] != '{') return false;
+    size_t b = line.find_last_not_of(" \t\r\n");
+    if (b == std::string::npos || line[b] != '}') return false;
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (size_t i = a; i <= b; ++i) {
+        char c = line[i];
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+        } else {
+            if (c == '"') in_str = true;
+            else if (c == '{') ++depth;
+            else if (c == '}') {
+                --depth;
+                if (depth < 0) return false;
+                if (depth == 0 && i != b) return false;
+            }
+        }
+    }
+    return (!in_str && depth == 0);
+}
+
+static bool extract_json_str(const std::string& line, const std::string& key, std::string& out) {
+    std::string pat = "\"" + key + "\":\"";
+    size_t p = line.find(pat);
+    if (p == std::string::npos) return false;
+    p += pat.size();
+    size_t q = line.find('"', p);
+    if (q == std::string::npos) return false;
+    out = line.substr(p, q - p);
+    return true;
+}
+
+static bool extract_json_token(const std::string& line, const std::string& key, std::string& out) {
+    std::string pat = "\"" + key + "\":";
+    size_t p = line.find(pat);
+    if (p == std::string::npos) return false;
+    p += pat.size();
+    while (p < line.size() && line[p] == ' ') ++p;
+    size_t q = p;
+    while (q < line.size() && line[q] != ',' && line[q] != '}' && line[q] != ' ') ++q;
+    out = line.substr(p, q - p);
+    return !out.empty();
+}
+
+static std::string exposure_ineligible_reason(const HstImageHost& c) {
+    std::vector<std::string> reasons;
+    if (!c.expflag.empty() && c.expflag != "NORMAL") reasons.push_back("expflag:" + c.expflag);
+    if (!c.scan_typ.empty() && c.scan_typ != "N" && c.scan_typ != "NONE") reasons.push_back("scan_typ:" + c.scan_typ);
+    if (c.mtflag) reasons.push_back("mtflag");
+    std::string out;
+    for (size_t i = 0; i < reasons.size(); ++i) {
+        if (i > 0) out += ",";
+        out += reasons[i];
+    }
+    return out;
+}
 
 static std::string json_esc(const std::string& s) {
     std::string out;
@@ -48,20 +111,66 @@ static int run_manifest_batch(
     bool resume, int n_workers, int sci_ext, int binsize, float dtheta, bool exact_mrt)
 {
     std::unordered_set<std::string> done_ids;
+    bool has_existing_meta = false;
+    size_t n_prev_failed = 0;
     if (resume) {
-        std::ifstream prev(out_jsonl);
-        std::string line;
-        while (std::getline(prev, line)) {
-            size_t p = line.find("\"obs_id\":\"");
-            if (p != std::string::npos) {
-                p += 10;
-                size_t q = line.find('"', p);
-                if (q != std::string::npos) done_ids.insert(line.substr(p, q - p));
+        std::ifstream prev(out_jsonl, std::ios::binary);
+        if (prev) {
+            std::string line;
+            std::streamoff last_good_pos = 0;
+            bool saw_truncated_tail = false;
+            while (std::getline(prev, line)) {
+                std::streamoff cur_pos = prev.tellg();
+                if (cur_pos < 0) {
+                    prev.clear();
+                    prev.seekg(0, std::ios::end);
+                    cur_pos = prev.tellg();
+                }
+                if (line.empty()) { last_good_pos = cur_pos; continue; }
+                if (!is_complete_json_object(line)) {
+                    saw_truncated_tail = true;
+                    break;
+                }
+                last_good_pos = cur_pos;
+                if (line.find("\"_meta\":true") != std::string::npos) {
+                    has_existing_meta = true;
+                    std::string m_bs, m_ex, m_se;
+                    if (extract_json_token(line, "binsize", m_bs) && std::atoi(m_bs.c_str()) != binsize) {
+                        std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint binsize=%s != requested %d\n",
+                                     m_bs.c_str(), binsize);
+                        return 1;
+                    }
+                    if (extract_json_token(line, "exact_mrt", m_ex) && ((m_ex == "true") != exact_mrt)) {
+                        std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint exact_mrt=%s != requested %s\n",
+                                     m_ex.c_str(), exact_mrt ? "true" : "false");
+                        return 1;
+                    }
+                    if (extract_json_token(line, "sci_ext", m_se) && std::atoi(m_se.c_str()) != sci_ext) {
+                        std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint sci_ext=%s != requested %d\n",
+                                     m_se.c_str(), sci_ext);
+                        return 1;
+                    }
+                    continue;
+                }
+                std::string oid, st;
+                if (extract_json_str(line, "obs_id", oid) && extract_json_str(line, "status", st)) {
+                    if (st == "ok") done_ids.insert(oid);
+                    else ++n_prev_failed; // failed rows will be cleanly retried!
+                }
             }
-        }
-        if (!done_ids.empty()) {
-            std::printf("[batch] Resuming from %s: %zu exposures already completed (skipping).\n",
-                        out_jsonl.c_str(), done_ids.size());
+            prev.close();
+            if (saw_truncated_tail) {
+                std::fprintf(stderr, "[batch] Recovering truncated tail in %s (truncating to %lld bytes)\n",
+                             out_jsonl.c_str(), static_cast<long long>(last_good_pos));
+                if (::truncate(out_jsonl.c_str(), static_cast<off_t>(last_good_pos)) != 0) {
+                    std::fprintf(stderr, "[batch] Failed to truncate corrupt tail in %s\n", out_jsonl.c_str());
+                    return 1;
+                }
+            }
+            if (!done_ids.empty() || n_prev_failed > 0) {
+                std::printf("[batch] Resuming from %s: %zu ok completed (skipping), %zu previous failures will retry.\n",
+                            out_jsonl.c_str(), done_ids.size(), n_prev_failed);
+            }
         }
     }
 
@@ -105,29 +214,53 @@ static int run_manifest_batch(
     std::fflush(stdout);
     if (total == 0) return 0;
 
+    // Open and validate output stream BEFORE starting producer threads (prevents queue deadlock on open error!)
+    std::ofstream out(out_jsonl, resume ? (std::ios::out | std::ios::app) : (std::ios::out | std::ios::trunc));
+    if (!out) {
+        std::fprintf(stderr, "[batch] Cannot open output file: %s\n", out_jsonl.c_str());
+        return 1;
+    }
+    if (!resume || !has_existing_meta) {
+        out << "{\"_meta\":true,\"version\":\"v6.1\",\"binsize\":" << binsize
+            << ",\"dtheta\":" << std::fixed << std::setprecision(3) << dtheta
+            << ",\"exact_mrt\":" << (exact_mrt ? "true" : "false")
+            << ",\"sci_ext\":" << sci_ext << "}\n";
+        out.flush();
+        if (!out) {
+            std::fprintf(stderr, "[batch] Failed writing metadata header to %s\n", out_jsonl.c_str());
+            return 1;
+        }
+    }
+
     std::vector<int> exts_to_run = (sci_ext > 0) ? std::vector<int>{sci_ext} : std::vector<int>{1, 4};
     // Keep 1 persistent TLS Keep-Alive connection per worker when workers >= 4 (0 repeated TLS handshakes!)
     int range_threads = (n_workers >= 4) ? 1 : 4;
 
-    // Bounded producer-consumer queue (max 5 decoded exposures in RAM ~600 MB)
+    // Bounded producer-consumer queue (max 5 decoded exposures in RAM ~600 MB) with cooperative cancellation
     constexpr size_t kMaxQueue = 5;
     std::mutex q_mtx;
     std::condition_variable cv_not_full, cv_not_empty;
     std::deque<PrefetchedExposure> queue;
     std::atomic<size_t> next_idx{0};
     std::atomic<int> active_producers{n_workers};
+    std::atomic<bool> abort_flag{false};
 
     std::vector<std::thread> producers;
     for (int w = 0; w < n_workers; ++w) {
         producers.emplace_back([&]() {
-            while (true) {
+            while (!abort_flag.load()) {
                 size_t idx = next_idx.fetch_add(1);
                 if (idx >= total) break;
                 PrefetchedExposure pe;
                 pe.item = todo[idx];
-                pe.stream_ok = stream_hst_acs_s3_multi(pe.item.s3_url, exts_to_run, pe.chips, true, range_threads);
+                bool is_http = (pe.item.s3_url.rfind("http://", 0) == 0 ||
+                                pe.item.s3_url.rfind("https://", 0) == 0);
+                pe.stream_ok = is_http
+                    ? stream_hst_acs_s3_multi(pe.item.s3_url, exts_to_run, pe.chips, true, range_threads)
+                    : load_hst_fits_local_multi(pe.item.s3_url, exts_to_run, pe.chips, true);
                 std::unique_lock<std::mutex> lk(q_mtx);
-                cv_not_full.wait(lk, [&]() { return queue.size() < kMaxQueue; });
+                cv_not_full.wait(lk, [&]() { return abort_flag.load() || queue.size() < kMaxQueue; });
+                if (abort_flag.load()) break;
                 queue.push_back(std::move(pe));
                 lk.unlock();
                 cv_not_empty.notify_one();
@@ -138,17 +271,11 @@ static int run_manifest_batch(
         });
     }
 
-    std::ofstream out(out_jsonl, resume ? (std::ios::out | std::ios::app) : std::ios::out);
-    if (!out) {
-        std::fprintf(stderr, "[batch] Cannot open output file: %s\n", out_jsonl.c_str());
-        for (auto& th : producers) th.join();
-        return 1;
-    }
-
     auto t_start = std::chrono::steady_clock::now();
     size_t n_done = 0, n_ok = 0, n_fail = 0, n_with_trail = 0, n_total_trails = 0;
     uint64_t total_stream_bytes = 0;
     double total_gpu_ms = 0.0;
+    bool io_error = false;
 
     MrtConfig cfg;
     cfg.binsize       = binsize;
@@ -178,9 +305,17 @@ static int run_manifest_batch(
             ++n_fail;
             js << "{\"obs_id\":\"" << json_esc(pe.item.obs_id)
                << "\",\"instrument\":\"" << json_esc(pe.item.instrument)
-               << "\",\"status\":\"stream_fail\",\"n_confirmed\":0,\"trails\":[]}\n";
+               << "\",\"status\":\"stream_fail\",\"eligible\":false,\"ineligible_reason\":\"stream_fail\",\"n_confirmed\":0,\"trails\":[]}\n";
             out << js.str();
             out.flush();
+            if (!out) {
+                std::fprintf(stderr, "[batch] I/O write/flush failure on %s\n", out_jsonl.c_str());
+                io_error = true;
+                abort_flag.store(true);
+                cv_not_full.notify_all();
+                cv_not_empty.notify_all();
+                break;
+            }
         } else {
             uint64_t exp_bytes = 0;
             for (const auto& c : pe.chips) exp_bytes += c.bytes_streamed;
@@ -213,13 +348,14 @@ static int run_manifest_batch(
                 ++n_fail;
                 js << "{\"obs_id\":\"" << json_esc(pe.item.obs_id)
                    << "\",\"instrument\":\"" << json_esc(pe.item.instrument)
-                   << "\",\"status\":\"gpu_fail\",\"n_confirmed\":0,\"trails\":[]}\n";
+                   << "\",\"status\":\"gpu_fail\",\"eligible\":false,\"ineligible_reason\":\"gpu_fail\",\"n_confirmed\":0,\"trails\":[]}\n";
             } else {
                 ++n_ok;
                 total_gpu_ms += exp_gpu_ms;
                 if (exp_confirmed > 0) { ++n_with_trail; n_total_trails += exp_confirmed; }
                 const auto& c0 = pe.chips[0];
                 std::string inst_out = !pe.item.instrument.empty() ? pe.item.instrument : c0.instrument;
+                std::string inelig = exposure_ineligible_reason(c0);
                 js << "{\"obs_id\":\"" << json_esc(pe.item.obs_id)
                    << "\",\"instrument\":\"" << json_esc(inst_out)
                    << "\",\"date_obs\":\"" << json_esc(c0.date_obs)
@@ -235,6 +371,8 @@ static int run_manifest_batch(
                    << ",\"mtflag\":" << (c0.mtflag ? 1 : 0)
                    << ",\"expflag\":\"" << json_esc(c0.expflag) << "\""
                    << ",\"scan_typ\":\"" << json_esc(c0.scan_typ) << "\""
+                   << ",\"eligible\":" << (inelig.empty() ? "true" : "false")
+                   << ",\"ineligible_reason\":\"" << json_esc(inelig) << "\""
                    << ",\"psf_n\":" << psf_n
                    << ",\"psf_e\":" << psf_e
                    << ",\"psf_th\":" << psf_th
@@ -287,6 +425,14 @@ static int run_manifest_batch(
             }
             out << js.str();
             out.flush();
+            if (!out) {
+                std::fprintf(stderr, "[batch] I/O write/flush failure on %s\n", out_jsonl.c_str());
+                io_error = true;
+                abort_flag.store(true);
+                cv_not_full.notify_all();
+                cv_not_empty.notify_all();
+                break;
+            }
         }
 
         if (n_done % 25 == 0 || n_done == total) {
@@ -304,6 +450,7 @@ static int run_manifest_batch(
     }
 
     for (auto& th : producers) th.join();
+    if (io_error) return 1;
     double tot_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     std::printf("\n[batch DONE] %zu ok, %zu fail | %.2f GB streamed (0.00 GB disk) in %.1fs (%.1f MB/s, %.2f exp/s) | %zu/%zu exposures w/ confirmed trails (%zu total trails)\n",
                 n_ok, n_fail, total_stream_bytes / 1e9, tot_sec,
@@ -316,11 +463,13 @@ static int run_manifest_batch(
 int main(int argc, char** argv) {
     // NASA's official findsat_mrt Hubble ACS/WFC satellite-trail example: j97006j5q_flc.fits
     std::string s3_url = "https://stpubdata.s3.amazonaws.com/hst/public/j970/j97006j5q/j97006j5q_flc.fits";
+    std::string local_fits;
     int sci_ext = 0; // 0 = process BOTH ACS/WFC chips (HDU 1 WFC2 + HDU 4 WFC1); or pass --ext 1 / --ext 4
     int binsize = 4;
     float dtheta = 0.5f;
     bool bench_all_bins = false;
     bool exact_mrt = false;
+    bool strict_oracle = false;
     int  bench_sustained = 0;
     std::string out_dir = "results";
     std::string manifest_path;
@@ -330,11 +479,13 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--url") == 0 && i + 1 < argc) s3_url = argv[++i];
+        else if (std::strcmp(argv[i], "--fits") == 0 && i + 1 < argc) local_fits = argv[++i];
         else if (std::strcmp(argv[i], "--ext") == 0 && i + 1 < argc) sci_ext = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--binsize") == 0 && i + 1 < argc) binsize = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--dtheta") == 0 && i + 1 < argc) dtheta = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--bench-all") == 0) bench_all_bins = true;
         else if (std::strcmp(argv[i], "--exact-mrt") == 0) exact_mrt = true;
+        else if (std::strcmp(argv[i], "--strict-oracle") == 0) strict_oracle = true;
         else if (std::strcmp(argv[i], "--bench-sustained") == 0 && i + 1 < argc) bench_sustained = std::max(1, std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) out_dir = argv[++i];
         else if (std::strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) manifest_path = argv[++i];
@@ -354,15 +505,24 @@ int main(int argc, char** argv) {
 
     std::vector<int> exts_to_run = (sci_ext > 0) ? std::vector<int>{sci_ext} : std::vector<int>{1, 4};
     std::vector<HstImageHost> chips;
-    if (!stream_hst_acs_s3_multi(s3_url, exts_to_run, chips) || chips.empty()) {
-        std::fprintf(stderr, "Failed to stream Hubble ACS FITS from STScI S3.\n");
+    bool loaded = !local_fits.empty()
+        ? load_hst_fits_local_multi(local_fits, exts_to_run, chips, false)
+        : stream_hst_acs_s3_multi(s3_url, exts_to_run, chips);
+    if (!loaded || chips.empty()) {
+        std::fprintf(stderr, "Failed to load Hubble FITS input.\n");
         return 1;
     }
 
     // Sustained back-to-back GPU compute benchmark (zero network wait / zero P8 idle clock drops!)
     if (bench_sustained > 0) {
-        std::printf("\n=== SUSTAINED %d-ITERATION DUAL-CHIP GPU BENCHMARK (%zu chips in RAM, 0 network wait) ===\n",
+        std::printf("\n=== SUSTAINED %d-ITERATION GPU BENCHMARK (%zu chip(s) in RAM, 0 network wait) ===\n",
                     bench_sustained, chips.size());
+        struct SustRow {
+            int bs; bool brady; int iters; int n_conf;
+            double mean_ms, med_ms, min_ms, max_ms, h2d_ms, pre_ms, radon_ms, post_ms;
+            std::vector<double> samples_ms;
+        };
+        std::vector<SustRow> srows;
         for (int bs : {4, 2, 1}) {
             for (bool use_brady : {true, false}) {
                 MrtConfig bcfg;
@@ -377,36 +537,80 @@ int main(int argc, char** argv) {
                 for (int w = 0; w < 3; ++w) {
                     for (const auto& c : chips) {
                         MrtRunResult tmp;
-                        if (use_brady) run_hubble_brady_gpu(c, bcfg, tmp);
-                        else           run_hubble_mrt_gpu(c, bcfg, tmp);
+                        bool ok_w = use_brady ? run_hubble_brady_gpu(c, bcfg, tmp)
+                                              : run_hubble_mrt_gpu(c, bcfg, tmp);
+                        if (!ok_w) {
+                            std::fprintf(stderr, "[bench] GPU failure during warmup (bs=%d, brady=%d)\n", bs, use_brady ? 1 : 0);
+                            return 1;
+                        }
                     }
                 }
                 int iters = (bs == 1 && !use_brady) ? std::min(bench_sustained, 5) : bench_sustained;
-                auto t0 = std::chrono::steady_clock::now();
                 double sum_pre = 0, sum_radon = 0, sum_post = 0, sum_h2d = 0;
                 int n_conf = 0;
+                std::vector<double> samples_ms;
+                samples_ms.reserve(iters);
                 for (int it = 0; it < iters; ++it) {
+                    auto ti0 = std::chrono::steady_clock::now();
                     n_conf = 0;
                     for (const auto& c : chips) {
                         MrtRunResult r;
-                        if (use_brady) run_hubble_brady_gpu(c, bcfg, r);
-                        else           run_hubble_mrt_gpu(c, bcfg, r);
+                        bool ok_r = use_brady ? run_hubble_brady_gpu(c, bcfg, r)
+                                              : run_hubble_mrt_gpu(c, bcfg, r);
+                        if (!ok_r) {
+                            std::fprintf(stderr, "[bench] GPU failure at iter %d (bs=%d, brady=%d)\n", it, bs, use_brady ? 1 : 0);
+                            return 1;
+                        }
                         sum_h2d   += r.h2d_ms;
                         sum_pre   += r.preproc_ms;
                         sum_radon += r.mrt_gpu_ms;
                         sum_post  += r.stats_gpu_ms + r.frangi_gpu_ms;
                         for (const auto& tr : r.trails) if (tr.confirmed) ++n_conf;
                     }
+                    samples_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count());
                 }
-                double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+                std::vector<double> sorted_s = samples_ms;
+                std::sort(sorted_s.begin(), sorted_s.end());
+                double sum_w = 0.0;
+                for (double v : samples_ms) sum_w += v;
+                double wall_ms = sum_w / iters;
+                double med_ms  = sorted_s[iters / 2];
                 double exp_per_s = 1000.0 / wall_ms;
                 double sec_13k   = 13102.0 * wall_ms / 1000.0;
-                std::printf("  binsize=%d | %-20s | wall=%6.2f ms/exp (H2D=%4.1f Pre=%4.1f Radon=%5.1f Post=%4.1f) | %6.1f exp/s | 13,102 exps = %5.1f s | conf=%d\n",
+                std::printf("  binsize=%d | %-20s | mean=%6.2f med=%6.2f ms/exp (H2D=%4.1f Pre=%4.1f Radon=%5.1f Post=%4.1f) | %6.1f exp/s | 13,102 exps = %5.1f s | conf=%d\n",
                             bs, use_brady ? "v6 Brady O(N^2logN)" : "v5 Exact O(N^3)",
-                            wall_ms, sum_h2d/iters, sum_pre/iters, sum_radon/iters, sum_post/iters,
+                            wall_ms, med_ms, sum_h2d/iters, sum_pre/iters, sum_radon/iters, sum_post/iters,
                             exp_per_s, sec_13k, n_conf);
                 std::fflush(stdout);
+                srows.push_back({bs, use_brady, iters, n_conf, wall_ms, med_ms, sorted_s.front(), sorted_s.back(),
+                                 sum_h2d/iters, sum_pre/iters, sum_radon/iters, sum_post/iters, std::move(samples_ms)});
             }
+        }
+        std::ofstream bf(out_dir + "/hubble_sustained_bench.json");
+        if (bf) {
+            bf << std::fixed << std::setprecision(4)
+               << "{\n  \"dataset\": \"" << json_esc(chips[0].dataset) << "\",\n"
+               << "  \"n_chips\": " << chips.size() << ",\n"
+               << "  \"dtheta_deg\": " << dtheta << ",\n"
+               << "  \"runs\": [\n";
+            for (size_t i = 0; i < srows.size(); ++i) {
+                const auto& sr = srows[i];
+                bf << "    {\"binsize\": " << sr.bs
+                   << ", \"mode\": \"" << (sr.brady ? "brady_frt" : "exact_mrt") << "\""
+                   << ", \"iters\": " << sr.iters << ", \"confirmed\": " << sr.n_conf
+                   << ", \"wall_mean_ms\": " << sr.mean_ms << ", \"wall_median_ms\": " << sr.med_ms
+                   << ", \"wall_min_ms\": " << sr.min_ms << ", \"wall_max_ms\": " << sr.max_ms
+                   << ", \"h2d_ms\": " << sr.h2d_ms << ", \"preproc_ms\": " << sr.pre_ms
+                   << ", \"radon_ms\": " << sr.radon_ms << ", \"post_ms\": " << sr.post_ms
+                   << ", \"samples_ms\": [";
+                for (size_t k = 0; k < sr.samples_ms.size(); ++k) {
+                    if (k > 0) bf << ", ";
+                    bf << sr.samples_ms[k];
+                }
+                bf << "]}" << (i + 1 < srows.size() ? "," : "") << "\n";
+            }
+            bf << "  ]\n}\n";
+            std::printf("[bench] Wrote %s/hubble_sustained_bench.json\n", out_dir.c_str());
         }
         return 0;
     }
@@ -446,8 +650,17 @@ int main(int argc, char** argv) {
                         r.mrt_gpu_ms, r.stats_gpu_ms, r.total_gpu_ms);
             std::printf("  Native C++ CPU Est    : 1T = %8.1f ms (%.1fx) | 8T = %8.1f ms (%.1fx)\n",
                         r.cpu_1t_est_ms, r.speedup_vs_1t, r.cpu_8t_est_ms, r.speedup_vs_8t);
-            std::printf("  Exact CPU FP64 Oracle : %d rays checked | len_mismatches=%d | max_abs_err=%.3e\n",
-                        r.oracle_rays_checked, r.oracle_len_mismatches, r.oracle_max_abs_err);
+            std::printf("  Exact CPU FP64 Oracle : %d attempted | %d equal-len | %d diff1 | %d mismatch(>1) | %d evaluated | max_abs_err=%.3e\n",
+                        r.oracle_rays_checked, r.oracle_rays_equal_len, r.oracle_len_diff1,
+                        r.oracle_len_mismatches, r.oracle_rays_evaluated, r.oracle_max_abs_err);
+            if (strict_oracle && !cfg.use_brady_frt) {
+                float tol = std::max(0.1f, 0.005f * r.image_stddev);
+                if (r.oracle_rays_evaluated == 0 || r.oracle_len_mismatches > 0 || r.oracle_max_abs_err > tol) {
+                    std::fprintf(stderr, "FAIL: Strict oracle numerical check failed (eval=%d, mism=%d, err=%.3e > tol=%.3e)\n",
+                                 r.oracle_rays_evaluated, r.oracle_len_mismatches, r.oracle_max_abs_err, tol);
+                    return 2;
+                }
+            }
             int n_conf = 0;
             for (const auto& t : r.trails) if (t.confirmed) ++n_conf;
             std::printf("  Candidates / Confirmed: %zu / %d (bg_med=%.2f, img_std=%.2f, mrt_med=%.3f)\n",
@@ -472,7 +685,7 @@ int main(int argc, char** argv) {
         f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
         f.write(reinterpret_cast<const char*>(p_res.binned_img.data()), p_res.binned_img.size() * sizeof(float));
     }
-    {
+    if (!p_res.mrt_snr.empty()) {
         std::ofstream f(out_dir + "/hubble_mrt_snr.bin", std::ios::binary);
         uint32_t hdr[2] = {static_cast<uint32_t>(p_res.pad_p), static_cast<uint32_t>(p_res.n_theta)};
         f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
@@ -516,6 +729,9 @@ int main(int argc, char** argv) {
               << ", \"speedup_vs_1t\": " << r.speedup_vs_1t
               << ", \"speedup_vs_8t\": " << r.speedup_vs_8t
               << ", \"oracle_rays\": " << r.oracle_rays_checked
+              << ", \"oracle_rays_equal_len\": " << r.oracle_rays_equal_len
+              << ", \"oracle_rays_evaluated\": " << r.oracle_rays_evaluated
+              << ", \"oracle_len_diff1\": " << r.oracle_len_diff1
               << ", \"oracle_len_mismatches\": " << r.oracle_len_mismatches
               << ", \"oracle_max_abs_err\": " << std::scientific << r.oracle_max_abs_err << std::fixed
               << ", \"n_trails\": " << r.trails.size() << "}" << (i + 1 < bench_runs.size() ? "," : "") << "\n";

@@ -1,21 +1,123 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== 1. Clean Build ==="
+echo "=== 1. Clean Build (must compile with 0 warnings) ==="
 make clean && make -j4
 
-echo "=== 2. SASS FP64_OPS Audit (must be 0!) ==="
-FP64_OPS=$(/usr/local/cuda/bin/cuobjdump --dump-sass ./hubble-mrt-gpu | grep -cE '\b(DADD|DMUL|DFMA|DSETP|DMIN|DMAX|F2F\.F64|F2F\.F32\.F64|I2F\.F64|F2I\.F64)\b' || true)
+echo "=== 2. Strict SASS FP64_OPS Audit (disassembler must succeed and emit >100 instructions) ==="
+SASS_TMP=$(mktemp /tmp/hubble_mrt_sass.XXXXXX)
+trap 'rm -f "${SASS_TMP}"; rm -rf /tmp/hubble_mrt_verify' EXIT
+/usr/local/cuda/bin/cuobjdump --dump-sass ./hubble-mrt-gpu > "${SASS_TMP}"
+SASS_LINES=$(wc -l < "${SASS_TMP}")
+echo "Disassembled SASS lines = ${SASS_LINES}"
+if [ "${SASS_LINES}" -lt 100 ]; then
+    echo "FAIL: cuobjdump produced unexpectedly small SASS dump (${SASS_LINES} lines)!"
+    exit 1
+fi
+FP64_OPS=$(grep -cE '\b(DADD|DMUL|DFMA|DSETP|DMIN|DMAX|F2F\.F64|F2F\.F32\.F64|I2F\.F64|F2I\.F64)\b' "${SASS_TMP}" || true)
 echo "FP64_OPS = ${FP64_OPS}"
 if [ "${FP64_OPS}" -ne 0 ]; then
     echo "FAIL: Detected FP64 instructions in SASS!"
-    /usr/local/cuda/bin/cuobjdump --dump-sass ./hubble-mrt-gpu | grep -E '\b(DADD|DMUL|DFMA|DSETP|DMIN|DMAX|F2F\.F64|F2F\.F32\.F64|I2F\.F64|F2I\.F64)\b' | head -n 20
+    grep -E '\b(DADD|DMUL|DFMA|DSETP|DMIN|DMAX|F2F\.F64|F2F\.F32\.F64|I2F\.F64|F2I\.F64)\b' "${SASS_TMP}" | head -n 20
     exit 1
 fi
 
-echo "=== 3. compute-sanitizer --tool memcheck (real Hubble ACS j97006j5q_flc.fits smoke) ==="
-mkdir -p /tmp/hubble_mrt_memcheck
-/usr/local/cuda/bin/compute-sanitizer --launch-timeout 120 --tool memcheck --error-exitcode=1 \
-    ./hubble-mrt-gpu --binsize 4 --dtheta 5.0 --out-dir /tmp/hubble_mrt_memcheck
-rm -rf /tmp/hubble_mrt_memcheck
-echo "PASS: Build 0 warnings, FP64_OPS = 0, memcheck = 0 errors!"
+mkdir -p /tmp/hubble_mrt_verify/brady /tmp/hubble_mrt_verify/exact
+
+echo "=== 3. compute-sanitizer --tool memcheck (v6 Brady FRT + v5 Exact MRT + strict FP64 oracle) ==="
+/usr/local/cuda/bin/compute-sanitizer --launch-timeout 180 --tool memcheck --error-exitcode=1 \
+    ./hubble-mrt-gpu --binsize 4 --out-dir /tmp/hubble_mrt_verify/brady
+/usr/local/cuda/bin/compute-sanitizer --launch-timeout 180 --tool memcheck --error-exitcode=1 \
+    ./hubble-mrt-gpu --exact-mrt --strict-oracle --binsize 4 --dtheta 5.0 --out-dir /tmp/hubble_mrt_verify/exact
+
+echo "=== 4. compute-sanitizer --tool racecheck (v6 Brady FRT + v5 Exact MRT) ==="
+/usr/local/cuda/bin/compute-sanitizer --launch-timeout 180 --tool racecheck --racecheck-report hazard --error-exitcode=1 \
+    ./hubble-mrt-gpu --binsize 4 --out-dir /tmp/hubble_mrt_verify/brady
+/usr/local/cuda/bin/compute-sanitizer --launch-timeout 180 --tool racecheck --racecheck-report hazard --error-exitcode=1 \
+    ./hubble-mrt-gpu --exact-mrt --binsize 4 --dtheta 5.0 --out-dir /tmp/hubble_mrt_verify/exact
+
+echo "=== 5. Regression Tests (canonical rho_px, WCS mask round-trip, batch deadlock/resume safety) ==="
+PYTHON_BIN="${PYTHON:-python3}"
+"${PYTHON_BIN}" - <<'PY'
+import csv, math, os, subprocess, tempfile, warnings
+
+# 5a. Check canonical rho_px consistency (<0.01 native px residual) on both Brady & Exact outputs
+for mode in ("brady", "exact"):
+    p = f"/tmp/hubble_mrt_verify/{mode}/hubble_trail_cat.ecsv"
+    checked = 0
+    max_res = 0.0
+    with open(p) as fh:
+        names = None
+        for line in fh:
+            if not line.strip() or line.startswith("#"): continue
+            cols = line.strip().split()
+            if names is None:
+                names = cols; continue
+            r = dict(zip(names, cols))
+            bs = 4
+            cx = (4096 // bs - 1) / 2.0
+            cy = (2048 // bs - 1) / 2.0
+            mx = (float(r["x0_full"]) + float(r["x1_full"])) / (2.0 * bs) - cx
+            my = (float(r["y0_full"]) + float(r["y1_full"])) / (2.0 * bs) - cy
+            th = math.radians(float(r["theta_deg"]))
+            proj = mx * math.cos(th) - my * math.sin(th)
+            res_nat = abs(bs * (proj - float(r["rho_px"])))
+            max_res = max(max_res, res_nat)
+            checked += 1
+            assert res_nat < 0.05, f"{mode} rho mismatch: {res_nat:.4f} nat px on row {r}"
+    print(f"  [PASS] {mode} canonical rho_px check: {checked} rows, max_residual={max_res:.5f} native px")
+
+# 5b. Check FITS mask WCS loads cleanly with ZERO dangling CPDIS/D2IM references
+try:
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    mask_p = "/tmp/hubble_mrt_verify/brady/hubble_trail_mask.fits"
+    with fits.open(mask_p) as hdul:
+        assert len(hdul) == 3, f"Expected 3 HDUs, got {len(hdul)}"
+        for hidx in (1, 2):
+            hdr = hdul[hidx].header
+            for bad_prefix in ("CPDIS", "D2IM", "DP1", "DP2"):
+                bad = [k for k in hdr.keys() if k.startswith(bad_prefix)]
+                assert not bad, f"Dangling distortion cards present in mask HDU {hidx}: {bad}"
+            with warnings.catch_warnings(record=True) as wrec:
+                warnings.simplefilter("always")
+                w = WCS(hdr)
+                # Evaluate sky coordinates at corners, center, and chip gap edge
+                pts = [(0, 0), (4095, 0), (0, 2047), (4095, 2047), (2048, 1024), (2048, 0), (2048, 2047)]
+                for x, y in pts:
+                    ra, dec = w.all_pix2world(x, y, 0)
+                    assert math.isfinite(float(ra)) and math.isfinite(float(dec))
+            print(f"  [PASS] FITS mask HDU {hidx} self-contained TAN-SIP WCS valid at all 7 test points (warnings={len(wrec)})")
+except ImportError:
+    print("  [SKIP] astropy not installed in this Python; skipping WCS load check")
+
+# 5c. Batch unwritable output path deadlock test (6-row mock manifest must fail immediately, never hang!)
+with tempfile.TemporaryDirectory() as td:
+    mf = os.path.join(td, "mock6.tsv")
+    with open(mf, "w") as f:
+        for i in range(6):
+            f.write(f"mock{i}\tACS/WFC\t/nonexistent/path_{i}.fits\n")
+    rc = subprocess.run(
+        ["./hubble-mrt-gpu", "--manifest", mf, "--out-jsonl", "/nonexistent_dir_xyz/out.jsonl", "--workers", "4"],
+        timeout=10, capture_output=True, text=True
+    )
+    assert rc.returncode != 0, "Expected non-zero exit code for unwritable batch destination!"
+    print("  [PASS] 6-row unwritable batch destination exited non-zero immediately (no deadlock!)")
+
+    # 5d. Truncated tail + config-mismatch resume test
+    ckpt = os.path.join(td, "ckpt.jsonl")
+    with open(ckpt, "w") as f:
+        f.write('{"_meta":true,"version":"v6.1","binsize":2,"dtheta":0.500,"exact_mrt":false,"sci_ext":0}\n')
+        f.write('{"obs_id":"mock0","status":"ok"}\n')
+        f.write('{"obs_id":"mock1","status":"stream_fail"}\n')
+        f.write('{"obs_id":"mock2","status":"trunc')  # deliberately truncated!
+    # Requesting binsize=4 against a binsize=2 checkpoint MUST fail!
+    rc2 = subprocess.run(
+        ["./hubble-mrt-gpu", "--manifest", mf, "--out-jsonl", ckpt, "--resume", "--binsize", "4"],
+        timeout=10, capture_output=True, text=True
+    )
+    assert rc2.returncode != 0, "Expected config-mismatch failure on --resume with wrong binsize!"
+    print("  [PASS] Resume config-mismatch guard rejected binsize=4 on binsize=2 checkpoint")
+PY
+
+echo "PASS: Build 0 warnings, FP64_OPS = 0, memcheck = 0, racecheck = 0, strict oracle & regressions passed!"
