@@ -3,3 +3,4 @@ hubble-mrt-gpu
 __pycache__/
 *.pyc
 results/*.bin
+results/*.fits
