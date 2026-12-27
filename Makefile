@@ -18,7 +18,7 @@ build/stream_hst_s3.o: src/stream_hst_s3.cpp src/mrt_types.hpp | build
 build/main.o: src/main.cpp src/mrt_types.hpp | build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-build/hubble_mrt_gpu.o: src/hubble_mrt_gpu.cu src/mrt_types.hpp src/df64.cuh | build
+build/hubble_mrt_gpu.o: src/hubble_mrt_gpu.cu src/mrt_types.hpp src/df64.cuh src/gpu_postproc.cuh | build
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET): build/stream_hst_s3.o build/main.o build/hubble_mrt_gpu.o

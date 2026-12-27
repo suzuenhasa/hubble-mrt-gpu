@@ -91,6 +91,17 @@ static size_t write_vec_cb(void* ptr, size_t size, size_t nmemb, void* ud) {
     return n;
 }
 
+struct ThreadCurl {
+    void* h = nullptr;
+    ThreadCurl() { h = curl_api().easy_init(); }
+    ~ThreadCurl() { if (h) curl_api().easy_cleanup(h); }
+};
+
+static void* get_thread_curl() {
+    thread_local ThreadCurl tc;
+    return tc.h;
+}
+
 static bool http_range(void* curl, const std::string& url, uint64_t off, uint64_t len,
                        std::vector<uint8_t>& out, int retries = 3)
 {
@@ -123,20 +134,16 @@ static bool http_range(void* curl, const std::string& url, uint64_t off, uint64_
     return false;
 }
 
-// Parallel multi-chunk HTTP Range downloader for fast zero-disk HDU streaming
+// Parallel multi-chunk HTTP Range downloader (reuses thread_local keep-alive TLS handle when n_threads <= 1!)
 static bool http_range_parallel(const std::string& url, uint64_t off, uint64_t total_len,
                                 std::vector<uint8_t>& out, int n_threads = 4)
 {
-    out.resize(static_cast<size_t>(total_len));
     if (total_len < (4u << 20) || n_threads <= 1) {
-        void* c = curl_api().easy_init();
-        std::vector<uint8_t> tmp;
-        bool ok = http_range(c, url, off, total_len, tmp);
-        curl_api().easy_cleanup(c);
-        if (!ok || tmp.size() < total_len) return false;
-        std::memcpy(out.data(), tmp.data(), static_cast<size_t>(total_len));
-        return true;
+        void* c = get_thread_curl();
+        if (!c) return false;
+        return http_range(c, url, off, total_len, out) && out.size() >= total_len;
     }
+    out.resize(static_cast<size_t>(total_len));
     std::vector<std::thread> ths;
     std::vector<int> ok_flags(n_threads, 0);
     uint64_t chunk = (total_len + n_threads - 1) / n_threads;
@@ -204,22 +211,6 @@ static bool is_preserved_wcs_card(const std::string& k) {
             k == "VAFACTOR" || k == "CCDCHIP" || k == "RA_APER" || k == "DEC_APER");
 }
 
-static inline float read_be_f32(const uint8_t* p) {
-    uint32_t u;
-    std::memcpy(&u, p, 4);
-    u = __builtin_bswap32(u);
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-static inline int16_t read_be_i16(const uint8_t* p) {
-    uint16_t u;
-    std::memcpy(&u, p, 2);
-    u = __builtin_bswap16(u);
-    return static_cast<int16_t>(u);
-}
-
 } // namespace
 
 bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts,
@@ -232,7 +223,7 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
 
     int max_ext = 0;
     for (int e : sci_exts) max_ext = std::max(max_ext, e + 2);
-    void* curl = curl_api().easy_init();
+    void* curl = get_thread_curl();
     if (!curl) return false;
 
     std::vector<HduInfo> hdus;
@@ -261,7 +252,6 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
                 if (h >= 4 && hdus.size() >= 4) { found_end = false; break; }
                 if (!quiet) std::fprintf(stderr, "[s3-hst] Failed reading HDU %d header at offset %llu (%s)\n",
                                          h, static_cast<unsigned long long>(off + scan_off), dataset.c_str());
-                curl_api().easy_cleanup(curl);
                 return false;
             }
             hdr_streamed += part.size();
@@ -305,7 +295,6 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
             if (h >= 4 && hdus.size() >= 4) break; // 1-chip FITS file ended cleanly after HDU 3
             if (!quiet) std::fprintf(stderr, "[s3-hst] HDU %d header > %llu bytes (%s)\n",
                                      h, static_cast<unsigned long long>(kMaxHdr), dataset.c_str());
-            curl_api().easy_cleanup(curl);
             return false;
         }
         uint64_t nelem = (hi.naxis == 0) ? 0ULL :
@@ -318,7 +307,6 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
         hdus.push_back(std::move(hi));
         off = hdus.back().data_off + data_pad;
     }
-    curl_api().easy_cleanup(curl);
 
     std::string filter_name;
     if (!filt_single.empty()) filter_name = filt_single;
@@ -369,18 +357,12 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
             std::fflush(stdout);
         }
 
-        std::vector<uint8_t> raw_sci, raw_dq;
-        if (!http_range_parallel(s3_url, h_sci.data_off, h_sci.data_bytes, raw_sci, range_threads)) return false;
-        if (!http_range_parallel(s3_url, h_dq.data_off,  h_dq.data_bytes,  raw_dq,  range_threads)) return false;
-        out.bytes_streamed += raw_sci.size() + raw_dq.size();
-
+        // Zero CPU byte-swap & zero extra RAM copy: move raw big-endian S3 buffers straight into HstImageHost for GPU __byte_perm!
+        if (!http_range_parallel(s3_url, h_sci.data_off, h_sci.data_bytes, out.raw_sci_be, range_threads)) return false;
+        if (!http_range_parallel(s3_url, h_dq.data_off,  h_dq.data_bytes,  out.raw_dq_be,  range_threads)) return false;
+        out.bytes_streamed += out.raw_sci_be.size() + out.raw_dq_be.size();
         const size_t npix = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
-        out.sci.resize(npix);
-        out.dq.resize(npix);
-        for (size_t i = 0; i < npix; ++i) {
-            out.sci[i] = read_be_f32(raw_sci.data() + i * 4);
-            out.dq[i]  = read_be_i16(raw_dq.data()  + i * 2);
-        }
+        if (out.raw_sci_be.size() < npix * 4 || out.raw_dq_be.size() < npix * 2) return false;
         out.stream_ms = now_ms() - t0;
         out_chips.push_back(std::move(out));
     }

@@ -13,6 +13,7 @@
 
 #include "mrt_types.hpp"
 #include "df64.cuh"
+#include "gpu_postproc.cuh"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <chrono>
@@ -105,10 +106,8 @@ __global__ void gpu_global_radix_hist_kernel(
     }
 }
 
-static bool gpu_exact_nanmedian(const float* d_arr, int n, int take_abs, float& out_med) {
-    uint32_t *d_hist = nullptr, *d_cnt = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_hist, 256 * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_cnt,  sizeof(uint32_t)));
+static bool gpu_exact_nanmedian(const float* d_arr, int n, int take_abs, float& out_med,
+                                uint32_t* d_hist, uint32_t* d_cnt) {
     int grid = std::min(512, (n + 255) / 256);
     uint32_t h_hist[256];
 
@@ -120,7 +119,6 @@ static bool gpu_exact_nanmedian(const float* d_arr, int n, int take_abs, float& 
     CUDA_CHECK(cudaMemcpy(&total_fin, d_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
 
     if (total_fin == 0u) {
-        cudaFree(d_hist); cudaFree(d_cnt);
         out_med = 0.0f;
         return true;
     }
@@ -156,7 +154,6 @@ static bool gpu_exact_nanmedian(const float* d_arr, int n, int take_abs, float& 
         float v_lo = find_rank(r_hi - 1u);
         out_med = 0.5f * (v_lo + v_hi);
     }
-    cudaFree(d_hist); cudaFree(d_cnt);
     return true;
 }
 
@@ -718,36 +715,6 @@ __global__ void gpu_build_asinh_kernel(
     out_asinh[idx] = isfinite(v) ? asinhf(v / asinh_scale) : 0.0f;
 }
 
-__global__ void gpu_frangi_gauss_x_kernel(
-    int W, int H, const float* __restrict__ in, float* __restrict__ out,
-    const float* __restrict__ k, int rad)
-{
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    const float* row = in + y * W;
-    float acc = 0.0f;
-    for (int d = -rad; d <= rad; ++d) {
-        int xx = min(W - 1, max(0, x + d));
-        acc = fmaf(row[xx], k[d + rad], acc);
-    }
-    out[y * W + x] = acc;
-}
-
-__global__ void gpu_frangi_gauss_y_kernel(
-    int W, int H, const float* __restrict__ in, float* __restrict__ out,
-    const float* __restrict__ k, int rad)
-{
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= W || y >= H) return;
-    float acc = 0.0f;
-    for (int d = -rad; d <= rad; ++d) {
-        int yy = min(H - 1, max(0, y + d));
-        acc = fmaf(in[yy * W + x], k[d + rad], acc);
-    }
-    out[y * W + x] = acc;
-}
 
 __global__ void gpu_hessian_frangi_2d_kernel(
     int W, int H, int border, const float* __restrict__ I,
@@ -798,370 +765,14 @@ __global__ void gpu_hessian_frangi_2d_kernel(
 // Marches along smooth ridge tangent (sailing straight through X intersections!) and requires
 // genuine smooth quadratic bending (bend >= 12 deg, sagitta >= 25 nat-px, RMS <= 16 nat-px, sag/rms >= 4.0)
 // -> catches curved close-pass satellite/asteroid arcs while giving ZERO straight star-cross or cluster-worm FPs!
+
+
 static bool is_bad_guiding_or_scan(const HstImageHost& img) {
-    // Reject Take-Data-Flag slew/acquisition failures (e.g. EXPFLAG='TDF-DOWN AT EXPSTART' in 1-gyro mode)
-    // and deliberate WFC3 spatial-scan exposures (SCAN_TYP='C'/'D') where stars streak across the detector!
     if (!img.expflag.empty() && img.expflag != "NORMAL") return true;
     if (!img.scan_typ.empty() && img.scan_typ != "N" && img.scan_typ != "NONE") return true;
     return false;
 }
 
-static void extract_curved_frangi_arcs(
-    const HstImageHost& img, uint16_t dq_ignore_mask,
-    const std::vector<float>& ridge, const std::vector<float>& ang,
-    int W, int H, int bs, int sci_ext, bool mtflag, float psf_coh_e,
-    const std::vector<TrailDetection>& mrt_trails,
-    std::vector<CurvedArcDetection>& out_arcs)
-{
-    out_arcs.clear();
-    if (mtflag || psf_coh_e >= 0.30f || is_bad_guiding_or_scan(img)) return;
-
-    // Scale-invariant physical parameters (consistent across binsize=4, 2, 1!)
-    const float bscale   = 4.0f / static_cast<float>(bs); // 1.0 @ bs=4, 2.0 @ bs=2, 4.0 @ bs=1
-    const int   border   = std::max(12, static_cast<int>(std::lround(12.0f * bscale))); // 48 native px
-    const int   s_stride = std::max(2,  static_cast<int>(std::lround(2.0f  * bscale))); // 8 native px
-    const float step_sz  = 2.0f * bscale;                                               // 8 native px/step
-    const int   snap_rad = std::max(3,  static_cast<int>(std::lround(3.0f  * bscale))); // 12 native px
-    const int   used_rad = std::max(12, static_cast<int>(std::lround(12.0f * bscale))); // 48 native px
-    const uint16_t bad_mask = static_cast<uint16_t>(~dq_ignore_mask);
-
-    // Collect strong ridge seeds (>= 0.55) sorted descending by Frangi strength
-    struct Seed { int x, y; float v; };
-    std::vector<Seed> seeds;
-    seeds.reserve(4096);
-    for (int y = border; y < H - border; y += s_stride) {
-        const float* row = ridge.data() + static_cast<size_t>(y) * W;
-        for (int x = border; x < W - border; x += s_stride) {
-            if (row[x] >= 0.55f) seeds.push_back({x, y, row[x]});
-        }
-    }
-    std::sort(seeds.begin(), seeds.end(), [](const Seed& a, const Seed& b) { return a.v > b.v; });
-
-    std::vector<uint8_t> used(static_cast<size_t>(W) * H, 0);
-    auto march = [&](float x0, float y0, float dx0, float dy0) {
-        struct Pt { float x, y, v; };
-        std::vector<Pt> pts;
-        pts.reserve(256);
-        float x = x0, y = y0, dx = dx0, dy = dy0;
-        for (int step = 0; step < 600; ++step) {
-            x += step_sz * dx;
-            y += step_sz * dy;
-            int ix = static_cast<int>(std::lround(x));
-            int iy = static_cast<int>(std::lround(y));
-            if (ix < border || ix >= W - border || iy < border || iy >= H - border) break;
-            // Perpendicular normal snap within +-12 native px onto exact Frangi ridge crest
-            float nx = -dy, ny = dx;
-            float best_v = -1.0f, best_d = 0.0f;
-            for (int d = -snap_rad; d <= snap_rad; ++d) {
-                int sx = static_cast<int>(std::lround(x + d * nx));
-                int sy = static_cast<int>(std::lround(y + d * ny));
-                if (sx >= border && sx < W - border && sy >= border && sy < H - border) {
-                    float rv = ridge[static_cast<size_t>(sy) * W + sx];
-                    if (rv > best_v) { best_v = rv; best_d = static_cast<float>(d); }
-                }
-            }
-            if (best_v < 0.35f) break;
-            x += best_d * nx;
-            y += best_d * ny;
-            ix = static_cast<int>(std::lround(x));
-            iy = static_cast<int>(std::lround(y));
-            if (ix < border || ix >= W - border || iy < border || iy >= H - border) break;
-            float a_loc = ang[static_cast<size_t>(iy) * W + ix];
-            float ntx = std::cos(a_loc), nty = std::sin(a_loc);
-            float dot = ntx * dx + nty * dy;
-            if (dot < 0.0f) { ntx = -ntx; nty = -nty; dot = -dot; }
-            if (dot > 0.94f) { // smooth update within ~20 deg -> sails straight through X intersections!
-                dx = 0.7f * dx + 0.3f * ntx;
-                dy = 0.7f * dy + 0.3f * nty;
-                float n = std::hypot(dx, dy);
-                if (n > 1e-6f) { dx /= n; dy /= n; }
-            }
-            pts.push_back({x, y, best_v});
-        }
-        return pts;
-    };
-
-    int arc_id = 0;
-    for (const auto& sd : seeds) {
-        if (used[static_cast<size_t>(sd.y) * W + sd.x]) continue;
-        float a0 = ang[static_cast<size_t>(sd.y) * W + sd.x];
-        float dx0 = std::cos(a0), dy0 = std::sin(a0);
-        auto fwd = march(static_cast<float>(sd.x), static_cast<float>(sd.y),  dx0,  dy0);
-        auto bwd = march(static_cast<float>(sd.x), static_cast<float>(sd.y), -dx0, -dy0);
-
-        struct Pt { float x, y, v; };
-        std::vector<Pt> chain;
-        chain.reserve(bwd.size() + 1 + fwd.size());
-        for (int i = static_cast<int>(bwd.size()) - 1; i >= 0; --i) chain.push_back({bwd[i].x, bwd[i].y, bwd[i].v});
-        chain.push_back({static_cast<float>(sd.x), static_cast<float>(sd.y), sd.v});
-        for (const auto& p : fwd) chain.push_back({p.x, p.y, p.v});
-
-        for (const auto& p : chain) {
-            int ix = static_cast<int>(std::lround(p.x));
-            int iy = static_cast<int>(std::lround(p.y));
-            int y0 = std::max(0, iy - used_rad), y1 = std::min(H - 1, iy + used_rad);
-            int x0 = std::max(0, ix - used_rad), x1 = std::min(W - 1, ix + used_rad);
-            for (int yy = y0; yy <= y1; ++yy)
-                for (int xx = x0; xx <= x1; ++xx)
-                    used[static_cast<size_t>(yy) * W + xx] = 1;
-        }
-
-        if (chain.size() < 80) continue;
-        double cdx = chain.back().x - chain.front().x;
-        double cdy = chain.back().y - chain.front().y;
-        double span_bin = std::hypot(cdx, cdy);
-        double span_nat = span_bin * bs;
-        if (span_nat < 1000.0) continue;
-
-        // Guard 1: Reject near-vertical CCD saturation bleed columns (e.g. jfg715sfq)
-        if (std::fabs(cdx) / std::max(1.0, std::fabs(cdy)) < 0.06) {
-            int b_cnt = 0, t_cnt = 0;
-            for (size_t i = 0; i < chain.size(); i += 2) {
-                int nx0 = std::clamp(static_cast<int>(std::lround(chain[i].x * bs)), 0, img.width - 1);
-                int ny0 = std::clamp(static_cast<int>(std::lround(chain[i].y * bs)), 0, img.height - 1);
-                ++t_cnt;
-                if ((static_cast<uint16_t>(img.dq[static_cast<size_t>(ny0) * img.width + nx0]) & bad_mask) != 0) ++b_cnt;
-            }
-            if (std::fabs(cdx) / std::max(1.0, std::fabs(cdy)) < 0.04 ||
-                (t_cnt > 0 && static_cast<double>(b_cnt) / t_cnt > 0.08)) continue;
-        }
-
-        double ux = cdx / span_bin, uy = cdy / span_bin;
-        double vx = -uy,            vy = ux;
-        double half_u = 0.5 * span_bin;
-
-        // Fit smooth quadratic v(t) = c0 + c1*t + c2*t^2 over t in [-1, +1]
-        double A[4][5] = {};
-        double sr = 0.0;
-        std::vector<double> ts(chain.size()), vs(chain.size());
-        for (size_t i = 0; i < chain.size(); ++i) {
-            double rx = chain[i].x - chain.front().x;
-            double ry = chain[i].y - chain.front().y;
-            double u = rx * ux + ry * uy;
-            double v = rx * vx + ry * vy;
-            double t = (u - half_u) / half_u;
-            ts[i] = t; vs[i] = v; sr += chain[i].v;
-            double b[3] = {1.0, t, t * t};
-            for (int r = 0; r < 3; ++r) {
-                for (int c = 0; c < 3; ++c) A[r][c] += b[r] * b[c];
-                A[r][3] += b[r] * v;
-            }
-        }
-        double coeff[4] = {};
-        bool ok = true;
-        for (int c = 0; c < 3; ++c) {
-            int piv = c;
-            for (int r = c + 1; r < 3; ++r) if (std::fabs(A[r][c]) > std::fabs(A[piv][c])) piv = r;
-            if (std::fabs(A[piv][c]) < 1e-12) { ok = false; break; }
-            if (piv != c) for (int k = c; k <= 3; ++k) std::swap(A[c][k], A[piv][k]);
-            double inv_p = 1.0 / A[c][c];
-            for (int k = c; k <= 3; ++k) A[c][k] *= inv_p;
-            for (int r = 0; r < 3; ++r) {
-                if (r == c) continue;
-                double f = A[r][c];
-                for (int k = c; k <= 3; ++k) A[r][k] -= f * A[c][k];
-            }
-        }
-        if (!ok) continue;
-        for (int r = 0; r < 3; ++r) coeff[r] = A[r][3];
-
-        double sag_bin = std::fabs(coeff[2]);
-        double s_lo = (coeff[1] - 2.0 * coeff[2]) / half_u;
-        double s_hi = (coeff[1] + 2.0 * coeff[2]) / half_u;
-        double bend_deg = std::fabs(std::atan(s_hi) - std::atan(s_lo)) * (180.0 / 3.14159265358979323846);
-
-        double ss = 0.0;
-        int n_agree = 0;
-        for (size_t i = 0; i < chain.size(); ++i) {
-            double v_fit = coeff[0] + coeff[1] * ts[i] + coeff[2] * ts[i] * ts[i];
-            double err = vs[i] - v_fit;
-            ss += err * err;
-            double dvdu = (coeff[1] + 2.0 * coeff[2] * ts[i]) / half_u;
-            double pred_ang = std::atan2(uy + dvdu * vy, ux + dvdu * vx);
-            if (pred_ang < 0.0) pred_ang += 3.14159265358979323846;
-            int ix = std::clamp(static_cast<int>(std::lround(chain[i].x)), 0, W - 1);
-            int iy = std::clamp(static_cast<int>(std::lround(chain[i].y)), 0, H - 1);
-            double da = std::fabs(pred_ang - static_cast<double>(ang[static_cast<size_t>(iy) * W + ix]));
-            if (da > 1.5707963) da = 3.14159265358979323846 - da;
-            if (da <= 0.262) ++n_agree;
-        }
-        double rms_bin = std::sqrt(ss / static_cast<double>(chain.size()));
-        double agree   = static_cast<double>(n_agree) / static_cast<double>(chain.size());
-        double mean_r  = sr / static_cast<double>(chain.size());
-
-        // Require tight smooth parabolic bowing (sag/rms >= 8.0 kills gyro/bleed/straight-drift FPs!)
-        double sag_nat = sag_bin * bs;
-        double rms_nat = rms_bin * bs;
-        if (bend_deg < 12.0 || bend_deg > 120.0) continue;
-        if (sag_nat < 25.0 || rms_nat > 16.0 || sag_nat / std::max(2.0, rms_nat) < 8.0) continue;
-        if (agree < 0.75 || mean_r < 0.50) continue;
-
-        // Guard 2: Skip if arc is mostly just tracking an already-confirmed straight MRT trail (e.g. jeea53g6q)
-        bool overlaps_mrt = false;
-        for (const auto& mt : mrt_trails) {
-            if (!mt.confirmed) continue;
-            double tdx = mt.x1_full - mt.x0_full, tdy = mt.y1_full - mt.y0_full;
-            double tl = std::hypot(tdx, tdy);
-            if (tl < 10.0) continue;
-            double tnx = -tdy / tl, tny = tdx / tl;
-            int n_near = 0;
-            for (size_t i = 0; i < chain.size(); i += 4) {
-                double px = chain[i].x * bs, py = chain[i].y * bs;
-                if (std::fabs((px - mt.x0_full) * tnx + (py - mt.y0_full) * tny) < 60.0) ++n_near;
-            }
-            if (n_near * 4 >= static_cast<int>(0.65 * chain.size())) { overlaps_mrt = true; break; }
-        }
-        if (overlaps_mrt) continue;
-
-        // Deduplicate against already-found curved arcs on the same chip (within 150 native px midpoint)
-        float mx_n = 0.5f * (chain.front().x + chain.back().x) * bs;
-        float my_n = 0.5f * (chain.front().y + chain.back().y) * bs;
-        bool dup = false;
-        for (const auto& ex : out_arcs) {
-            float emx = 0.5f * (ex.x0_full + ex.x1_full);
-            float emy = 0.5f * (ex.y0_full + ex.y1_full);
-            if (std::hypot(mx_n - emx, my_n - emy) < 150.0f) { dup = true; break; }
-        }
-        if (dup) continue;
-
-        CurvedArcDetection ca;
-        ca.id           = ++arc_id;
-        ca.sci_ext      = sci_ext;
-        ca.npix_bin     = static_cast<int>(chain.size());
-        ca.span_full_px = static_cast<float>(span_nat);
-        ca.sagitta_px   = static_cast<float>(sag_nat);
-        ca.bend_deg     = static_cast<float>(bend_deg);
-        ca.fit_rms_px   = static_cast<float>(rms_nat);
-        ca.tang_agree   = static_cast<float>(agree);
-        ca.mean_frangi  = static_cast<float>(mean_r);
-        ca.x0_full      = chain.front().x * bs;
-        ca.y0_full      = chain.front().y * bs;
-        ca.x1_full      = chain.back().x * bs;
-        ca.y1_full      = chain.back().y * bs;
-        out_arcs.push_back(ca);
-    }
-    std::sort(out_arcs.begin(), out_arcs.end(), [](const CurvedArcDetection& a, const CurvedArcDetection& b) {
-        return a.span_full_px * a.mean_frangi > b.span_full_px * b.mean_frangi;
-    });
-    if (out_arcs.size() > 5) out_arcs.resize(5);
-}
-
-// Coherent PSF star-trailing detector (weak-lensing quadrupole moment coherence on native image)
-// Distinguishes moving-target / parallel-drift / 1-gyro trailed-star exposures from genuine satellites!
-static void compute_coherent_psf_trailing(
-    const HstImageHost& img, uint16_t dq_ignore_mask, float bg_median, float img_std,
-    int& out_n_stars, float& out_coh_e, float& out_coh_theta_deg)
-{
-    out_n_stars = 0; out_coh_e = 0.0f; out_coh_theta_deg = 0.0f;
-    const int W = img.width, H = img.height;
-    const uint16_t bad_mask = static_cast<uint16_t>(~dq_ignore_mask);
-    const float peak_thresh = bg_median + std::max(50.0f, 12.0f * img_std);
-    constexpr int kTile = 128; // 512 tiles/chip -> ~50-250 clean stars, 4x faster on 2-vCPU Colab!
-    constexpr int kRad  = 14;  // 29x29 aperture captures both compact PSFs and 20-60px star trails
-
-    std::vector<std::pair<float, float>> e_vecs;
-    e_vecs.reserve(256);
-    std::vector<float> sky_v;
-    sky_v.reserve(64);
-
-    for (int ty = kRad + 2; ty < H - kRad - 2; ty += kTile) {
-        int ty1 = std::min(H - kRad - 2, ty + kTile);
-        for (int tx = kRad + 2; tx < W - kRad - 2; tx += kTile) {
-            int tx1 = std::min(W - kRad - 2, tx + kTile);
-            // Find brightest clean pixel in tile (stride 3 -> 2.2x faster peak scan)
-            float best_v = peak_thresh;
-            int bx = -1, by = -1;
-            for (int y = ty; y < ty1; y += 3) {
-                const float* srow = img.sci.data() + static_cast<size_t>(y) * W;
-                const int16_t* drow = img.dq.data() + static_cast<size_t>(y) * W;
-                for (int x = tx; x < tx1; x += 3) {
-                    if ((static_cast<uint16_t>(drow[x]) & bad_mask) != 0) continue;
-                    float v = srow[x];
-                    if (std::isfinite(v) && v > best_v) { best_v = v; bx = x; by = y; }
-                }
-            }
-            if (bx < 0) continue;
-            // Refine to exact local peak in 5x5 neighborhood
-            for (int dy = -2; dy <= 2; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
-                    int nx = bx + dx, ny = by + dy;
-                    size_t idx = static_cast<size_t>(ny) * W + nx;
-                    if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) != 0) continue;
-                    float v = img.sci[idx];
-                    if (std::isfinite(v) && v > best_v) { best_v = v; bx = nx; by = ny; }
-                }
-            }
-            if (bx < kRad || bx >= W - kRad || by < kRad || by >= H - kRad) continue;
-
-            // Reject saturated stars (bad DQ within 3x3) & compute local perimeter sky
-            bool sat = false;
-            for (int dy = -1; dy <= 1 && !sat; ++dy)
-                for (int dx = -1; dx <= 1; ++dx)
-                    if ((static_cast<uint16_t>(img.dq[static_cast<size_t>(by + dy) * W + (bx + dx)]) & bad_mask) != 0)
-                        sat = true;
-            if (sat) continue;
-
-            // Local sky median on border of 29x29 box (zero per-star heap allocation)
-            sky_v.clear();
-            for (int d = -kRad; d <= kRad; d += 2) {
-                for (int sgn : {-kRad, kRad}) {
-                    size_t i1 = static_cast<size_t>(by + sgn) * W + (bx + d);
-                    size_t i2 = static_cast<size_t>(by + d) * W + (bx + sgn);
-                    if ((static_cast<uint16_t>(img.dq[i1]) & bad_mask) == 0 && std::isfinite(img.sci[i1])) sky_v.push_back(img.sci[i1]);
-                    if ((static_cast<uint16_t>(img.dq[i2]) & bad_mask) == 0 && std::isfinite(img.sci[i2])) sky_v.push_back(img.sci[i2]);
-                }
-            }
-            if (sky_v.size() < 12) continue;
-            std::nth_element(sky_v.begin(), sky_v.begin() + sky_v.size() / 2, sky_v.end());
-            float loc_sky = sky_v[sky_v.size() / 2];
-            float pix_cut = std::max(3.0f * img_std, 0.08f * (best_v - loc_sky));
-
-            // Single-pass first & second intensity-weighted moments above threshold (parallel-axis theorem)
-            double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
-            int np = 0;
-            for (int dy = -kRad; dy <= kRad; ++dy) {
-                const float* srow = img.sci.data() + static_cast<size_t>(by + dy) * W + bx;
-                const int16_t* drow = img.dq.data() + static_cast<size_t>(by + dy) * W + bx;
-                for (int dx = -kRad; dx <= kRad; ++dx) {
-                    if ((static_cast<uint16_t>(drow[dx]) & bad_mask) != 0) continue;
-                    float wv = srow[dx] - loc_sky;
-                    if (std::isfinite(wv) && wv > pix_cut) {
-                        sw += wv; sx += wv * dx; sy += wv * dy;
-                        sxx += wv * dx * dx; syy += wv * dy * dy; sxy += wv * dx * dy;
-                        ++np;
-                    }
-                }
-            }
-            if (np < 6 || sw <= 0.0) continue; // reject single-pixel cosmic rays
-            double cx = sx / sw, cy = sy / sw;
-            double mxx = sxx / sw - cx * cx;
-            double myy = syy / sw - cy * cy;
-            double mxy = sxy / sw - cx * cy;
-            double tr = mxx + myy;
-            if (tr < 1.8) continue; // reject sharp 1-2 px cosmic rays
-            float e1 = static_cast<float>((mxx - myy) / tr);
-            float e2 = static_cast<float>((2.0 * mxy) / tr);
-            e_vecs.emplace_back(e1, e2);
-        }
-    }
-
-    out_n_stars = static_cast<int>(e_vecs.size());
-    if (out_n_stars < 6) return;
-
-    // Robust median of (e1, e2) across all detected stars!
-    std::vector<float> v1(out_n_stars), v2(out_n_stars);
-    for (int i = 0; i < out_n_stars; ++i) { v1[i] = e_vecs[i].first; v2[i] = e_vecs[i].second; }
-    std::nth_element(v1.begin(), v1.begin() + out_n_stars / 2, v1.end());
-    std::nth_element(v2.begin(), v2.begin() + out_n_stars / 2, v2.end());
-    float me1 = v1[out_n_stars / 2];
-    float me2 = v2[out_n_stars / 2];
-    out_coh_e = std::hypot(me1, me2);
-    double phi_deg = 0.5 * std::atan2(static_cast<double>(me2), static_cast<double>(me1)) * (180.0 / 3.14159265358979323846);
-    double th_deg = std::fmod(90.0 - phi_deg + 360.0, 180.0);
-    out_coh_theta_deg = static_cast<float>(th_deg);
-}
-
-// Small host linear solver for degree-1 / degree-3 sigma-clipped polynomial baseline (STScI parity)
 static bool solve_small_linear(int n, double A[4][5], double x[4]) {
     for (int c = 0; c < n; ++c) {
         int piv = c;
@@ -1180,64 +791,28 @@ static bool solve_small_linear(int n, double A[4][5], double x[4]) {
     return true;
 }
 
-// Native-resolution (4096x2048) 1D Gaussian profile fitting & segment persistence (exact acstools.findsat_mrt parity)
-static void fit_native_trail_profile(
-    const HstImageHost& img, uint16_t dq_mask, float bg_median, int bs, float max_width_px,
-    int psf_n_stars, float psf_coh_e, float psf_coh_theta, TrailDetection& td)
+// Tiny 241-element 1D cubic-baseline + 4-parameter LM Gaussian fit on GPU-sampled profile (0 image pixel reads!)
+static void fit_1d_gaussian_profile_host(
+    const float* raw_prof, int W, int H, int bs, TrailDetection& td, gpupost::GpuSegReq& out_sreq)
 {
-    const int W = img.width, H = img.height;
-    const uint16_t bad_mask = static_cast<uint16_t>(~dq_mask);
+    using gpupost::kHalfD;
+    using gpupost::kProfN;
+    out_sreq = {};
     double dx = td.x1_full - td.x0_full;
     double dy = td.y1_full - td.y0_full;
     double len = std::hypot(dx, dy);
     td.len_full_px = static_cast<float>(len);
     if (len < 32.0) return;
-    double ux = dx / len, uy = dy / len;     // unit tangent along trail
-    double nx = -uy, ny = ux;                // unit normal perpendicular to trail
+    double ux = dx / len, uy = dy / len;
+    double nx = -uy, ny = ux;
 
-    // 1. Sample perpendicular cross-section profile I(d) for d in [-120, +120] native px (STScI wide buffer!)
-    //    Take exact median across 128 points along the trail (full stride-1 for |d|<=80, stride-2 in far wings)
-    constexpr int kHalfD = 120;
-    constexpr int kProfN = 2 * kHalfD + 1;
-    constexpr int kAlong = 128;
     double prof[kProfN];
-    std::vector<float> col_vals;
-    col_vals.reserve(kAlong);
-    int core_tot = 0, core_bad = 0;
+    for (int di = 0; di < kProfN; ++di) prof[di] = static_cast<double>(raw_prof[di]);
 
-    for (int di = 0; di < kProfN; ++di) {
-        int d = di - kHalfD;
-        if (std::abs(d) > 80 && (di & 1)) {
-            prof[di] = std::numeric_limits<double>::quiet_NaN();
-            continue;
-        }
-        col_vals.clear();
-        for (int s = 0; s < kAlong; ++s) {
-            double frac = (s + 0.5) / static_cast<double>(kAlong);
-            int ix = static_cast<int>(std::lround(td.x0_full + frac * dx + d * nx));
-            int iy = static_cast<int>(std::lround(td.y0_full + frac * dy + d * ny));
-            if (ix < 0 || ix >= W || iy < 0 || iy >= H) continue;
-            size_t idx = static_cast<size_t>(iy) * W + ix;
-            bool is_bad = (static_cast<uint16_t>(img.dq[idx]) & bad_mask) != 0;
-            if (std::abs(d) <= 2) { ++core_tot; if (is_bad) ++core_bad; }
-            if (is_bad) continue;
-            float v = img.sci[idx];
-            if (std::isfinite(v)) col_vals.push_back(v - bg_median);
-        }
-        if (!col_vals.empty()) {
-            size_t m = col_vals.size() / 2;
-            std::nth_element(col_vals.begin(), col_vals.begin() + m, col_vals.end());
-            prof[di] = col_vals[m];
-        } else {
-            prof[di] = std::numeric_limits<double>::quiet_NaN();
-        }
-    }
-    td.bad_dq_frac = (core_tot > 0) ? (static_cast<float>(core_bad) / static_cast<float>(core_tot)) : 1.0f;
-
-    // 1b. STScI-exact sigma-clipped 3rd-order polynomial baseline subtraction on outer wings |d| >= 38 px
-    //     Flattens globular clusters & galaxy halos to zero while preserving localized satellite trails!
+    // 1. STScI-exact sigma-clipped 3rd-order polynomial baseline subtraction on outer wings |d| >= 38 px
     {
         std::vector<int> wing_idx;
+        wing_idx.reserve(kProfN);
         int n_lo = 0, n_hi = 0;
         for (int di = 0; di < kProfN; ++di) {
             int d = di - kHalfD;
@@ -1269,7 +844,6 @@ static void fit_native_trail_profile(
                 double sol[4] = {};
                 if (!solve_small_linear(np, A, sol)) break;
                 for (int r = 0; r < np; ++r) poly[r] = sol[r];
-                // 3-sigma MAD outlier clipping on wing residuals
                 std::vector<double> ares;
                 ares.reserve(cnt);
                 for (size_t j = 0; j < wing_idx.size(); ++j) {
@@ -1297,11 +871,10 @@ static void fit_native_trail_profile(
         }
     }
 
-    // Estimate residual outer baseline from |d| >= 38 px (near 0 after poly subtraction)
     std::vector<double> outer;
+    outer.reserve(kProfN);
     for (int di = 0; di < kProfN; ++di) {
-        int d = di - kHalfD;
-        if (std::abs(d) >= 38 && std::isfinite(prof[di])) outer.push_back(prof[di]);
+        if (std::abs(di - kHalfD) >= 38 && std::isfinite(prof[di])) outer.push_back(prof[di]);
     }
     double bg = 0.0;
     if (!outer.empty()) {
@@ -1309,7 +882,6 @@ static void fit_native_trail_profile(
         bg = outer[outer.size() / 2];
     }
 
-    // Initial peak estimate within |d| <= 12 px
     int best_di = kHalfD;
     double best_v = -1e30;
     for (int di = kHalfD - 12; di <= kHalfD + 12; ++di) {
@@ -1317,7 +889,6 @@ static void fit_native_trail_profile(
     }
     double amp = std::max(1.0, best_v - bg);
     double d0  = static_cast<double>(best_di - kHalfD);
-    // Initial sigma from half-max crossing
     double half_h = bg + 0.5 * amp;
     int w_hm = 1;
     for (int k = 1; best_di + k < kProfN && k < 30; ++k) {
@@ -1330,7 +901,7 @@ static void fit_native_trail_profile(
     }
     double sig = std::clamp(static_cast<double>(w_hm) / 2.35482, 1.0, 25.0);
 
-    // 2. Damped Levenberg-Marquardt 4-parameter Gaussian fit: f(d) = bg + amp * exp(-0.5 * ((d - d0)/sig)^2)
+    // 2. Damped Levenberg-Marquardt 4-parameter Gaussian fit
     double p[4] = {bg, amp, d0, sig};
     double lambda = 1e-2;
     auto eval_cost = [&](const double q[4]) {
@@ -1346,49 +917,33 @@ static void fit_native_trail_profile(
     };
     double cur_cost = eval_cost(p);
     for (int it = 0; it < 30; ++it) {
-        double H_mat[4][4] = {};
-        double g_vec[4] = {};
+        double H_mat[4][4] = {}, g_vec[4] = {};
         double inv_s = 1.0 / std::max(0.5, p[3]);
         for (int di = 0; di < kProfN; ++di) {
             if (!std::isfinite(prof[di])) continue;
             double x = static_cast<double>(di - kHalfD) - p[2];
             double z = x * inv_s;
             double e = std::exp(-0.5 * z * z);
-            double res = p[0] + p[1] * e - prof[di];
+            double r = p[0] + p[1] * e - prof[di];
             double J[4] = {1.0, e, p[1] * e * z * inv_s, p[1] * e * z * z * inv_s};
             for (int a = 0; a < 4; ++a) {
-                g_vec[a] += J[a] * res;
+                g_vec[a] += J[a] * r;
                 for (int b = 0; b < 4; ++b) H_mat[a][b] += J[a] * J[b];
             }
         }
         for (int a = 0; a < 4; ++a) H_mat[a][a] += lambda * (H_mat[a][a] + 1e-6);
-
-        // Solve 4x4 linear system via Gaussian elimination with partial pivoting
         double A[4][5];
         for (int a = 0; a < 4; ++a) {
             for (int b = 0; b < 4; ++b) A[a][b] = H_mat[a][b];
             A[a][4] = -g_vec[a];
         }
-        bool ok = true;
-        for (int c = 0; c < 4; ++c) {
-            int piv = c;
-            for (int r = c + 1; r < 4; ++r) if (std::fabs(A[r][c]) > std::fabs(A[piv][c])) piv = r;
-            if (std::fabs(A[piv][c]) < 1e-18) { ok = false; break; }
-            if (piv != c) for (int k = c; k <= 4; ++k) std::swap(A[c][k], A[piv][k]);
-            double inv_p = 1.0 / A[c][c];
-            for (int k = c; k <= 4; ++k) A[c][k] *= inv_p;
-            for (int r = 0; r < 4; ++r) {
-                if (r == c) continue;
-                double f = A[r][c];
-                for (int k = c; k <= 4; ++k) A[r][k] -= f * A[c][k];
-            }
-        }
-        if (!ok) { lambda *= 10.0; continue; }
+        double sol[4] = {};
+        if (!solve_small_linear(4, A, sol)) { lambda *= 10.0; continue; }
         double cand[4] = {
-            p[0] + A[0][4],
-            std::max(0.0, p[1] + A[1][4]),
-            std::clamp(p[2] + A[2][4], -16.0, 16.0),
-            std::clamp(p[3] + A[3][4], 0.6, 40.0)
+            p[0] + sol[0],
+            std::max(0.0, p[1] + sol[1]),
+            std::clamp(p[2] + sol[2], -16.0, 16.0),
+            std::clamp(p[3] + sol[3], 0.6, 40.0)
         };
         double nc = eval_cost(cand);
         if (nc < cur_cost) {
@@ -1402,8 +957,8 @@ static void fit_native_trail_profile(
         }
     }
 
-    // 3. Re-estimate baseline RMS outside +/-3*sigma and profile SNR (matching acstools)
     std::vector<double> bg_resid;
+    bg_resid.reserve(kProfN);
     double fit_ss = 0.0;
     int fit_n = 0;
     double inv_s = 1.0 / std::max(0.6, p[3]);
@@ -1425,25 +980,16 @@ static void fit_native_trail_profile(
     td.gauss_amp      = static_cast<float>(p[1]);
     td.gauss_sigma_px = static_cast<float>(p[3]);
     td.fwhm_px        = static_cast<float>(2.354820045 * p[3]);
-    td.width_px       = static_cast<float>(6.0 * p[3]); // exact acstools 2 * (3 * sigma)
+    td.width_px       = static_cast<float>(6.0 * p[3]);
     td.profile_snr    = static_cast<float>(p[1] / bg_rms);
     td.fit_rms        = static_cast<float>(std::sqrt(fit_ss / std::max(1, fit_n)));
+    td.peak_flux      = td.gauss_amp;
 
-    // Sub-pixel shift trail endpoints by fitted perpendicular offset d0
     td.x0_full = static_cast<float>(std::clamp(td.x0_full + p[2] * nx, 0.0, static_cast<double>(W - 1)));
     td.y0_full = static_cast<float>(std::clamp(td.y0_full + p[2] * ny, 0.0, static_cast<double>(H - 1)));
     td.x1_full = static_cast<float>(std::clamp(td.x1_full + p[2] * nx, 0.0, static_cast<double>(W - 1)));
     td.y1_full = static_cast<float>(std::clamp(td.y1_full + p[2] * ny, 0.0, static_cast<double>(H - 1)));
     td.rho_px += static_cast<float>(p[2] / static_cast<double>(bs));
-
-    // 4. Native-resolution 10-segment continuity, centroid tracking & brightness-uniformity check
-    //    Matches STScI streak_persistence centroid continuity + adds radial-decay spike discrimination!
-    //    Fast-path: skip expensive 10-segment scan if candidate already failed profile SNR or border/bleed checks!
-    constexpr int kSegs = 10;
-    constexpr int kSegPts = 16;
-    int seg_pass = 0, seg_valid = 0;
-    std::vector<float> seg_fluxes;
-    seg_fluxes.reserve(kSegs);
 
     float pre_mx = 0.5f * (td.x0_full + td.x1_full);
     float pre_my = 0.5f * (td.y0_full + td.y1_full);
@@ -1453,93 +999,46 @@ static void fit_native_trail_profile(
     bool pre_bleed = (td.bad_dq_frac > 0.14f || (pre_dvert <= 2.0f && td.bad_dq_frac > 0.08f));
     bool run_segs  = (!pre_edge && !pre_bleed && td.profile_snr >= 4.5f && td.gauss_amp > 0.0f);
 
-    if (run_segs) {
-        int inner_hw = std::max(1, static_cast<int>(std::lround(1.5 * p[3])));
-        int outer_lo = std::max(inner_hw + 5, static_cast<int>(std::lround(3.5 * p[3])));
-        int outer_hi = std::min(kHalfD, outer_lo + 16);
-        int scan_hw  = std::min(24, std::max(6, static_cast<int>(std::lround(2.5 * p[3]))));
-        float prev_c = 0.0f;
-        bool  has_prev_c = false;
-        float max_c_jump = std::max(4.5f, static_cast<float>(2.5 * p[3]));
+    out_sreq.x0_full  = td.x0_full;
+    out_sreq.y0_full  = td.y0_full;
+    out_sreq.x1_full  = td.x1_full;
+    out_sreq.y1_full  = td.y1_full;
+    out_sreq.inner_hw = std::max(1, static_cast<int>(std::lround(1.5 * p[3])));
+    out_sreq.outer_lo = std::max(out_sreq.inner_hw + 5, static_cast<int>(std::lround(3.5 * p[3])));
+    out_sreq.outer_hi = std::min(kHalfD, out_sreq.outer_lo + 16);
+    out_sreq.scan_hw  = std::min(24, std::max(6, static_cast<int>(std::lround(2.5 * p[3]))));
+    out_sreq.run_segs = run_segs ? 1 : 0;
+}
 
-        std::vector<float> in_v, out_v, sprof, dtmp, odev;
-        in_v.reserve(256); out_v.reserve(256); sprof.resize(2 * scan_hw + 1); dtmp.reserve(kSegPts); odev.reserve(256);
+static void finalize_trail_from_gpu_segments(
+    const HstImageHost& img, float max_width_px,
+    int psf_n_stars, float psf_coh_e, float psf_coh_theta,
+    const gpupost::GpuSegOut segs[10], TrailDetection& td)
+{
+    int seg_pass = 0, seg_valid = 0;
+    std::vector<float> seg_fluxes;
+    seg_fluxes.reserve(10);
+    float prev_c = 0.0f;
+    bool  has_prev_c = false;
+    float max_c_jump = std::max(4.5f, 2.5f * td.gauss_sigma_px);
 
-        for (int sg = 0; sg < kSegs; ++sg) {
-            in_v.clear(); out_v.clear();
-            std::fill(sprof.begin(), sprof.end(), std::numeric_limits<float>::quiet_NaN());
-            for (int d = -scan_hw; d <= scan_hw; ++d) {
-                dtmp.clear();
-                for (int k = 0; k < kSegPts; ++k) {
-                    double frac = (sg + (k + 0.5) / static_cast<double>(kSegPts)) / static_cast<double>(kSegs);
-                    double cx = td.x0_full + frac * (td.x1_full - td.x0_full);
-                    double cy = td.y0_full + frac * (td.y1_full - td.y0_full);
-                    int ix = static_cast<int>(std::lround(cx + d * nx));
-                    int iy = static_cast<int>(std::lround(cy + d * ny));
-                    if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
-                        size_t idx = static_cast<size_t>(iy) * W + ix;
-                        if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) == 0 && std::isfinite(img.sci[idx])) {
-                            float v = img.sci[idx] - bg_median;
-                            dtmp.push_back(v);
-                            if (std::abs(d) <= inner_hw) in_v.push_back(v);
-                        }
-                    }
-                }
-                if (dtmp.size() >= 4) {
-                    std::nth_element(dtmp.begin(), dtmp.begin() + dtmp.size() / 2, dtmp.end());
-                    sprof[d + scan_hw] = dtmp[dtmp.size() / 2];
-                }
-            }
-            for (int k = 0; k < kSegPts; ++k) {
-                double frac = (sg + (k + 0.5) / static_cast<double>(kSegPts)) / static_cast<double>(kSegs);
-                double cx = td.x0_full + frac * (td.x1_full - td.x0_full);
-                double cy = td.y0_full + frac * (td.y1_full - td.y0_full);
-                for (int sgn : {-1, 1}) {
-                    for (int d = outer_lo; d <= outer_hi; d += 3) {
-                        int ix = static_cast<int>(std::lround(cx + sgn * d * nx));
-                        int iy = static_cast<int>(std::lround(cy + sgn * d * ny));
-                        if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
-                            size_t idx = static_cast<size_t>(iy) * W + ix;
-                            if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) == 0 && std::isfinite(img.sci[idx]))
-                                out_v.push_back(img.sci[idx] - bg_median);
-                        }
-                    }
-                }
-            }
-            if (in_v.size() >= 6 && out_v.size() >= 8) {
-                ++seg_valid;
-                std::nth_element(in_v.begin(), in_v.begin() + in_v.size() / 2, in_v.end());
-                std::nth_element(out_v.begin(), out_v.begin() + out_v.size() / 2, out_v.end());
-                float in_med = in_v[in_v.size() / 2];
-                float out_med = out_v[out_v.size() / 2];
-                float df = in_med - out_med;
-                seg_fluxes.push_back(df);
-
-                int best_d = 0; float best_pv = -1e30f;
-                for (int d = -scan_hw; d <= scan_hw; ++d) {
-                    float pv = sprof[d + scan_hw];
-                    if (std::isfinite(pv) && pv > best_pv) { best_pv = pv; best_d = d; }
-                }
-                bool centroid_ok = (std::fabs(static_cast<float>(best_d)) <= max_c_jump);
-                if (has_prev_c && std::fabs(static_cast<float>(best_d) - prev_c) > max_c_jump) centroid_ok = false;
-
-                odev.resize(out_v.size());
-                for (size_t i = 0; i < out_v.size(); ++i) odev[i] = std::fabs(out_v[i] - out_med);
-                std::nth_element(odev.begin(), odev.begin() + odev.size() / 2, odev.end());
-                float o_sig = std::max(1e-3f, odev[odev.size() / 2] / 0.67449f);
-                float seg_snr = df / (1.253f * o_sig / std::sqrt(static_cast<float>(in_v.size())));
-                if (seg_snr >= 2.5f && centroid_ok) {
-                    ++seg_pass;
-                    prev_c = static_cast<float>(best_d);
-                    has_prev_c = true;
-                }
-            }
+    for (int sg = 0; sg < 10; ++sg) {
+        if (!segs[sg].valid) continue;
+        ++seg_valid;
+        float df = segs[sg].in_med - segs[sg].out_med;
+        seg_fluxes.push_back(df);
+        float bd = static_cast<float>(segs[sg].best_d);
+        bool centroid_ok = (std::fabs(bd) <= max_c_jump);
+        if (has_prev_c && std::fabs(bd - prev_c) > max_c_jump) centroid_ok = false;
+        float seg_snr = df / (1.253f * segs[sg].o_sig / std::sqrt(static_cast<float>(std::max(1, segs[sg].in_cnt))));
+        if (seg_snr >= 2.5f && centroid_ok) {
+            ++seg_pass;
+            prev_c = bd;
+            has_prev_c = true;
         }
     }
     td.persistence = (seg_valid > 0) ? (static_cast<float>(seg_pass) / static_cast<float>(seg_valid)) : 0.0f;
-    td.peak_flux   = td.gauss_amp;
 
-    // Segment uniformity statistics: satellite trails are flat along the chip; diffraction spikes decay radially (~1/r^2)
     if (seg_fluxes.size() >= 4) {
         std::vector<float> sf_sorted = seg_fluxes;
         std::sort(sf_sorted.begin(), sf_sorted.end());
@@ -1550,7 +1049,6 @@ static void fit_native_trail_profile(
         for (size_t i = 0; i < sf_sorted.size(); ++i) sdev[i] = std::fabs(sf_sorted[i] - sf_med);
         std::sort(sdev.begin(), sdev.end());
         td.seg_cv = (sdev[sdev.size() / 2] / 0.67449f) / sf_med;
-
         auto med3 = [](float a, float b, float c) {
             if (a > b) std::swap(a, b);
             if (b > c) std::swap(b, c);
@@ -1563,53 +1061,48 @@ static void fit_native_trail_profile(
         td.seg_slope = std::max(e0 / e1, e1 / e0);
     }
 
-    // 5. Physics-calibrated satellite trail confirmation & transparent reject_flags bitmask
     int rflg = 0;
     float mx = 0.5f * (td.x0_full + td.x1_full);
     float my = 0.5f * (td.y0_full + td.y1_full);
-    if (mx < 60.0f || mx > static_cast<float>(W - 60) ||
-        my < 60.0f || my > static_cast<float>(H - 60) || td.len_full_px < 450.0f) {
-        rflg |= 1; // chip border / short corner chord
+    if (mx < 60.0f || mx > static_cast<float>(img.width - 60) ||
+        my < 60.0f || my > static_cast<float>(img.height - 60) || td.len_full_px < 450.0f) {
+        rflg |= 1;
     }
     float d_vert = std::min(td.theta_deg, 180.0f - td.theta_deg);
     if (td.bad_dq_frac > 0.14f || (d_vert <= 2.0f && td.bad_dq_frac > 0.08f)) {
-        rflg |= 2; // CCD saturation bleed / bad column
+        rflg |= 2;
     }
     bool sharp_faint_ok = ((td.profile_snr >= 6.0f && td.fwhm_px <= 10.0f && td.persistence >= 0.85f && td.snr >= 15.0f) ||
-                           (td.profile_snr >= 6.5f && td.fwhm_px <= 8.0f  && td.persistence >= 0.75f && td.snr >= 25.0f) ||
+                           (td.profile_snr >= 6.0f && td.fwhm_px <= 8.0f  && td.persistence >= 0.75f && td.snr >= 25.0f) ||
                            (td.profile_snr >= 5.5f && td.fwhm_px <= 8.0f  && td.persistence >= 0.90f && td.snr >= 18.0f));
     bool standard_ok    = (td.profile_snr >= 10.0f && td.snr >= 40.0f && td.width_px <= max_width_px && td.gauss_amp > 0.0f);
     if (!(standard_ok || sharp_faint_ok)) {
-        rflg |= 4; // low profile SNR / crowded diffuse stellar ridge
+        rflg |= 4;
     }
-    // Coherent PSF star-trailing / moving-target / TDF-DOWN slew / spatial-scan rejection!
     float d_psf_th = std::fabs(td.theta_deg - psf_coh_theta);
     if (d_psf_th > 90.0f) d_psf_th = 180.0f - d_psf_th;
     bool psf_trailed_match = (psf_n_stars >= 6 && psf_coh_e >= 0.30f && d_psf_th <= 12.0f);
     if (img.mtflag || psf_trailed_match || is_bad_guiding_or_scan(img)) {
-        rflg |= 8; // moving-target / TDF-DOWN guiding slew / spatial-scan / trailed-star exposure
+        rflg |= 8;
     }
-    // Camera-aware telescope spider diffraction spike check (radial decay / steep slope at fixed spider axes)
     bool is_wfc3 = (img.instrument.find("WFC3") != std::string::npos);
     bool on_spike_axis = false;
     if (is_wfc3) {
-        // WFC3/UVIS spider vanes sit at ~45-48 deg and ~134-139 deg (plus vertical 0 deg bleed)
         on_spike_axis = (std::fabs(td.theta_deg - 46.5f) <= 2.5f ||
                          std::fabs(td.theta_deg - 136.5f) <= 3.0f || d_vert <= 1.5f);
     } else {
-        // ACS/WFC spider vanes sit at ~0/178 deg and ~89-93 deg
         on_spike_axis = (d_vert <= 2.5f || (td.theta_deg >= 88.5f && td.theta_deg <= 93.5f));
     }
     if (on_spike_axis && (td.seg_slope >= 2.2f || td.seg_ratio >= 2.5f || td.seg_cv >= 0.55f)) {
-        rflg |= 16; // radially decaying diffraction spike on spider axis
+        rflg |= 16;
     }
     if (!is_wfc3 && d_vert <= 3.5f && td.seg_slope >= 10.0f && td.seg_cv >= 0.80f) {
-        rflg |= 16; // strong off-frame ACS/WFC vertical diffraction spike (up to 3.5 deg roll)
+        rflg |= 16;
     }
     if (td.persistence < 0.65f || (td.persistence < 0.75f && td.frangi_score < 0.50f) ||
         (td.fwhm_px > 18.0f && td.frangi_score < 0.55f) ||
-        (td.fwhm_px >= 30.0f && td.seg_cv > 0.30f)) {
-        rflg |= 32; // discontinuous, diffuse non-ridge, or wide clumpy cluster/galaxy/gyro ridge
+        (td.fwhm_px >= 20.0f && td.seg_cv > 0.35f)) {
+        rflg |= 32;
     }
     td.reject_flags = rflg;
     td.confirmed    = (rflg == 0);
@@ -1675,6 +1168,8 @@ static void compute_streak_endpoints(float rho, float theta_deg, int W, int H,
 
 } // namespace
 
+
+
 bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunResult& res) {
     res = MrtRunResult{};
     const int src_w = img.width, src_h = img.height, src_n = src_w * src_h;
@@ -1686,96 +1181,66 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
     const int pb_y  = (H + pad_y) / 2 - H / 2;
     const int center = P / 2;
     const int n_theta = static_cast<int>(std::round(180.0f / cfg.dtheta_deg));
+    const size_t n_sino = static_cast<size_t>(P) * static_cast<size_t>(n_theta);
+    const uint16_t bad_mask = static_cast<uint16_t>(~cfg.dq_ignore_mask);
 
     res.bin_w = W; res.bin_h = H; res.pad_p = P; res.n_theta = n_theta;
 
-    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
-    std::vector<float> h_cos_hi(n_theta), h_cos_lo(n_theta), h_sin_hi(n_theta), h_sin_lo(n_theta);
-    for (int t = 0; t < n_theta; ++t) {
-        double a = static_cast<double>(t) * static_cast<double>(cfg.dtheta_deg) * kDeg2Rad;
-        df64 dc = df64_from_double_host(std::cos(a));
-        df64 ds = df64_from_double_host(std::sin(a));
-        h_cos_hi[t] = dc.hi; h_cos_lo[t] = dc.lo;
-        h_sin_hi[t] = ds.hi; h_sin_lo[t] = ds.lo;
-    }
+    // Persistent GPU workspace (0 per-chip cudaMalloc/cudaFree overhead!)
+    static gpupost::GpuWorkspace ws;
+    if (!ws.ensure(src_w, src_h, W, H, P, n_theta, cfg.dtheta_deg)) return false;
 
-    float   *d_sci=nullptr, *d_masked=nullptr, *d_bin=nullptr;
-    int16_t *d_dq=nullptr;
-    float   *d_cos_hi=nullptr, *d_cos_lo=nullptr, *d_sin_hi=nullptr, *d_sin_lo=nullptr;
-    float   *d_mrt=nullptr, *d_snr=nullptr, *d_mf_snr=nullptr, *d_mf_sig=nullptr;
-    int32_t *d_len=nullptr;
-
-    const size_t n_sino = static_cast<size_t>(P) * static_cast<size_t>(n_theta);
+    // 1. H2D Upload (raw big-endian FITS bytes directly from S3 — ZERO CPU byte-swap!)
     double t_h2d = now_ms();
-    CUDA_CHECK(cudaMalloc(&d_sci,    src_n * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_dq,     src_n * sizeof(int16_t)));
-    CUDA_CHECK(cudaMalloc(&d_masked, src_n * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_bin,    static_cast<size_t>(W) * H * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_cos_hi, n_theta * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_cos_lo, n_theta * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_sin_hi, n_theta * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_sin_lo, n_theta * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_mrt,    n_sino * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_len,    n_sino * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_snr,    n_sino * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_mf_snr, n_sino * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_mf_sig, n_sino * sizeof(float)));
-
-    CUDA_CHECK(cudaMemcpy(d_sci, img.sci.data(), src_n * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_dq,  img.dq.data(),  src_n * sizeof(int16_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_cos_hi, h_cos_hi.data(), n_theta * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_cos_lo, h_cos_lo.data(), n_theta * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sin_hi, h_sin_hi.data(), n_theta * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sin_lo, h_sin_lo.data(), n_theta * sizeof(float), cudaMemcpyHostToDevice));
+    bool use_raw_be = (!img.raw_sci_be.empty() && !img.raw_dq_be.empty());
+    if (use_raw_be) {
+        CUDA_CHECK(cudaMemcpy(ws.d_raw_sci, img.raw_sci_be.data(), static_cast<size_t>(src_n) * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ws.d_raw_dq,  img.raw_dq_be.data(),  static_cast<size_t>(src_n) * 2, cudaMemcpyHostToDevice));
+    } else {
+        CUDA_CHECK(cudaMemcpy(ws.d_sci, img.sci.data(), static_cast<size_t>(src_n) * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ws.d_dq,  img.dq.data(),  static_cast<size_t>(src_n) * sizeof(int16_t), cudaMemcpyHostToDevice));
+    }
     res.h2d_ms = now_ms() - t_h2d;
 
-    // 1. Preprocessing on GPU: DQ Mask -> Background Median -> Rebin -> Image MAD -> 2D Texture Upload
+    // 2. GPU Preprocessing: Byte-Swap + DQ Mask -> Background Median -> Rebin -> Image MAD -> Texture
     double t_pre = now_ms();
-    gpu_apply_dq_mask_kernel<<<(src_n + 255) / 256, 256>>>(src_n, d_sci, d_dq, cfg.dq_ignore_mask, d_masked);
-    if (!gpu_exact_nanmedian(d_masked, src_n, 0, res.bg_median)) return false;
+    if (use_raw_be) {
+        gpupost::gpu_bswap_and_dq_mask_kernel<<<(src_n + 255) / 256, 256>>>(
+            src_n, ws.d_raw_sci, ws.d_raw_dq, cfg.dq_ignore_mask, ws.d_sci, ws.d_dq, ws.d_masked);
+    } else {
+        gpu_apply_dq_mask_kernel<<<(src_n + 255) / 256, 256>>>(src_n, ws.d_sci, ws.d_dq, cfg.dq_ignore_mask, ws.d_masked);
+    }
+    if (!gpu_exact_nanmedian(ws.d_masked, src_n, 0, res.bg_median, ws.d_hist, ws.d_cnt)) return false;
 
     dim3 blk2d(16, 16);
     dim3 grd2d((W + 15) / 16, (H + 15) / 16);
-    gpu_sub_bg_and_rebin_kernel<<<grd2d, blk2d>>>(src_w, src_h, d_masked, res.bg_median, bs, W, H, d_bin);
+    gpu_sub_bg_and_rebin_kernel<<<grd2d, blk2d>>>(src_w, src_h, ws.d_masked, res.bg_median, bs, W, H, ws.d_bin);
 
-    // Compute image_mad/stddev BEFORE MRT (zero extra work — already needed for TrailFinder SNR!)
-    if (!gpu_exact_nanmedian(d_bin, W * H, 1, res.image_mad)) return false;
+    if (!gpu_exact_nanmedian(ws.d_bin, W * H, 1, res.image_mad, ws.d_hist, ws.d_cnt)) return false;
     res.image_stddev = std::max(1.0e-3f, res.image_mad / 0.67449f);
 
-    cudaChannelFormatDesc chDesc = cudaCreateChannelDesc<float>();
-    cudaArray_t d_arr = nullptr;
-    CUDA_CHECK(cudaMallocArray(&d_arr, &chDesc, W, H));
-    CUDA_CHECK(cudaMemcpy2DToArray(d_arr, 0, 0, d_bin, W * sizeof(float),
+    CUDA_CHECK(cudaMemcpy2DToArray(ws.d_arr, 0, 0, ws.d_bin, W * sizeof(float),
                                    W * sizeof(float), H, cudaMemcpyDeviceToDevice));
-    cudaResourceDesc resDesc{};
-    resDesc.resType = cudaResourceTypeArray;
-    resDesc.res.array.array = d_arr;
-    cudaTextureDesc texDesc{};
-    texDesc.addressMode[0]   = cudaAddressModeClamp;
-    texDesc.addressMode[1]   = cudaAddressModeClamp;
-    texDesc.filterMode       = cudaFilterModePoint;
-    texDesc.readMode         = cudaReadModeElementType;
-    texDesc.normalizedCoords = 0;
-    cudaTextureObject_t tex_img = 0;
-    CUDA_CHECK(cudaCreateTextureObject(&tex_img, &resDesc, &texDesc, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaGetLastError());
     res.preproc_ms = now_ms() - t_pre;
 
-    // 2. Kernel 2: 100%-OCCUPANCY 1.6 KB SMEM 2-PASS EXACT VALUE-QUANTIZED MRT!
+    // 3. Fused 100%-Occupancy 2-Pass Exact Value-Quantized MRT on GPU
     float lo_val   = -3.0f * res.image_stddev;
-    float inv_step = 254.0f / (8.0f * res.image_stddev); // covers [-3*sigma, +5*sigma] at 0.0315*sigma/bin!
+    float inv_step = 254.0f / (8.0f * res.image_stddev);
     dim3 mrt_grid(P, n_theta);
 
     auto launch_mrt = [&]() {
         if (P <= 1280) {
             gpu_mrt_v4_exact_kernel<64><<<mrt_grid, 64>>>(
-                tex_img, W, H, P, pb_x, pb_y, center, n_theta,
-                d_cos_hi, d_cos_lo, d_sin_hi, d_sin_lo, lo_val, inv_step, cfg.min_length, d_mrt, d_len);
+                ws.tex_img, W, H, P, pb_x, pb_y, center, n_theta,
+                ws.d_cos_hi, ws.d_cos_lo, ws.d_sin_hi, ws.d_sin_lo,
+                lo_val, inv_step, cfg.min_length, ws.d_mrt, ws.d_len);
         } else {
             gpu_mrt_v4_exact_kernel<128><<<mrt_grid, 128>>>(
-                tex_img, W, H, P, pb_x, pb_y, center, n_theta,
-                d_cos_hi, d_cos_lo, d_sin_hi, d_sin_lo, lo_val, inv_step, cfg.min_length, d_mrt, d_len);
+                ws.tex_img, W, H, P, pb_x, pb_y, center, n_theta,
+                ws.d_cos_hi, ws.d_cos_lo, ws.d_sin_hi, ws.d_sin_lo,
+                lo_val, inv_step, cfg.min_length, ws.d_mrt, ws.d_len);
         }
     };
 
@@ -1784,141 +1249,151 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
-    cudaEvent_t ev0, ev1;
-    CUDA_CHECK(cudaEventCreate(&ev0));
-    CUDA_CHECK(cudaEventCreate(&ev1));
-    CUDA_CHECK(cudaEventRecord(ev0));
+    CUDA_CHECK(cudaEventRecord(ws.ev0));
     launch_mrt();
-    CUDA_CHECK(cudaEventRecord(ev1));
-    CUDA_CHECK(cudaEventSynchronize(ev1));
+    CUDA_CHECK(cudaEventRecord(ws.ev1));
+    CUDA_CHECK(cudaEventSynchronize(ws.ev1));
     CUDA_CHECK(cudaGetLastError());
     float ms_mrt = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms_mrt, ev0, ev1));
+    CUDA_CHECK(cudaEventElapsedTime(&ms_mrt, ws.ev0, ws.ev1));
     res.mrt_gpu_ms = ms_mrt;
 
-    // 3. Exact STScI TrailFinder mrt_median, 2D SNR sinogram, and Multi-Width Matched Filter on GPU
+    // 4. GPU SNR Sinogram + Multi-Width Matched Filter + GPU 3x3 NMS Peak Extractor + GPU Coherent PSF Trailing
     double t_st = now_ms();
-    if (!gpu_exact_nanmedian(d_mrt, static_cast<int>(n_sino), 0, res.mrt_median)) return false;
+    if (!gpu_exact_nanmedian(ws.d_mrt, static_cast<int>(n_sino), 0, res.mrt_median, ws.d_hist, ws.d_cnt)) return false;
 
     gpu_mrt_snr_kernel<<<(static_cast<int>(n_sino) + 255) / 256, 256>>>(
-        static_cast<int>(n_sino), d_mrt, d_len, res.mrt_median, res.image_stddev, cfg.min_length, d_snr);
+        static_cast<int>(n_sino), ws.d_mrt, ws.d_len, res.mrt_median, res.image_stddev, cfg.min_length, ws.d_snr);
     dim3 mf_blk(16, 16);
     dim3 mf_grd((n_theta + 15) / 16, (P + 15) / 16);
-    gpu_matched_filter_sino_kernel<<<mf_grd, mf_blk>>>(P, n_theta, d_snr, d_mf_snr, d_mf_sig);
+    gpu_matched_filter_sino_kernel<<<mf_grd, mf_blk>>>(P, n_theta, ws.d_snr, ws.d_mf_snr, ws.d_mf_sig);
+
+    CUDA_CHECK(cudaMemset(ws.d_peak_cnt, 0, sizeof(int)));
+    gpupost::gpu_sino_nms_peaks_kernel<<<mf_grd, mf_blk>>>(
+        P, n_theta, ws.d_mrt, ws.d_len, ws.d_snr, ws.d_mf_snr, ws.d_mf_sig, cfg.snr_thresh,
+        ws.d_peaks, ws.d_peak_cnt, gpupost::kMaxGpuPeaks);
+
+    CUDA_CHECK(cudaMemset(ws.d_psf_cnt, 0, sizeof(int)));
+    dim3 psf_grd((src_w - 32 + 127) / 128, (src_h - 32 + 127) / 128);
+    gpupost::gpu_coherent_psf_trailing_kernel<<<psf_grd, 128>>>(
+        src_w, src_h, ws.d_sci, ws.d_dq, bad_mask, res.bg_median,
+        res.image_stddev / std::max(1.0f, static_cast<float>(bs)),
+        ws.d_psf_e, ws.d_psf_cnt, gpupost::kMaxPsfTiles);
+
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaGetLastError());
     res.stats_gpu_ms = now_ms() - t_st;
 
-    // 4. Lightweight Pure-CUDA 4-Scale 2D Hessian Frangi Companion Pass (~2-5 ms GPU, FP64_OPS = 0)
-    //    (a) computes ridge confidence along MRT trails; (b) detects curved close-pass arcs (zero star-cross FPs!)
+    // 5. Shared-Memory Tiled Pure-CUDA 4-Scale 2D Hessian Frangi Pass + GPU Seed Collector
     double t_fr = now_ms();
-    const size_t n_bin = static_cast<size_t>(W) * H;
-    std::vector<float> h_frangi(n_bin, 0.0f), h_frangi_ang(n_bin, 0.0f);
+    const float bscale   = 4.0f / static_cast<float>(bs);
+    const int   f_border = std::max(12, 48 / bs);
+    const int   s_stride = std::max(2, static_cast<int>(std::lround(2.0f * bscale)));
     {
-        float *d_as=nullptr, *d_ftmp=nullptr, *d_fsm=nullptr, *d_fr=nullptr, *d_fa=nullptr, *d_fk=nullptr;
-        CUDA_CHECK(cudaMalloc(&d_as,   n_bin * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_ftmp, n_bin * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_fsm,  n_bin * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_fr,   n_bin * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_fa,   n_bin * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_fk,   64 * sizeof(float)));
-
         float asinh_scale = std::max(0.5f, 1.5f * res.image_stddev);
-        gpu_build_asinh_kernel<<<grd2d, blk2d>>>(d_bin, asinh_scale, W, H, d_as);
+        gpu_build_asinh_kernel<<<grd2d, blk2d>>>(ws.d_bin, asinh_scale, W, H, ws.d_as);
 
         const float f_sigmas_4[4] = {1.0f, 2.0f, 4.0f, 7.0f};
         const float f_sigmas_2[4] = {1.0f, 2.5f, 5.0f, 9.0f};
         const float* f_sigmas = (bs <= 2) ? f_sigmas_2 : f_sigmas_4;
-        const int f_border = std::max(12, 48 / bs);
         const float inv_2b2 = 1.0f / (2.0f * 0.38f * 0.38f);
         const float inv_2c2 = 1.0f / (2.0f * 0.35f * 0.35f);
+        dim3 fx_blk(128, 2);
+        dim3 fx_grd((W + 127) / 128, (H + 1) / 2);
+
         for (int si = 0; si < 4; ++si) {
             float s = f_sigmas[si];
             int rad = std::min(28, std::max(2, static_cast<int>(std::ceil(3.0f * s))));
-            std::vector<float> hk(2 * rad + 1);
+            float hk[64];
             float ksum = 0.0f;
             for (int d = -rad; d <= rad; ++d) { hk[d + rad] = std::exp(-0.5f * (d * d) / (s * s)); ksum += hk[d + rad]; }
-            for (float& v : hk) v /= ksum;
-            CUDA_CHECK(cudaMemcpy(d_fk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
-            gpu_frangi_gauss_x_kernel<<<grd2d, blk2d>>>(W, H, d_as, d_ftmp, d_fk, rad);
-            gpu_frangi_gauss_y_kernel<<<grd2d, blk2d>>>(W, H, d_ftmp, d_fsm, d_fk, rad);
-            gpu_hessian_frangi_2d_kernel<<<grd2d, blk2d>>>(W, H, f_border, d_fsm, d_fr, d_fa, s * s, inv_2b2, inv_2c2, si == 0 ? 1 : 0);
+            for (int i = 0; i < 2 * rad + 1; ++i) hk[i] /= ksum;
+            CUDA_CHECK(cudaMemcpy(ws.d_fk, hk, (2 * rad + 1) * sizeof(float), cudaMemcpyHostToDevice));
+            gpupost::gpu_frangi_gauss_x_smem_kernel<<<fx_grd, fx_blk>>>(W, H, ws.d_as, ws.d_ftmp, ws.d_fk, rad);
+            gpupost::gpu_frangi_gauss_y_smem_kernel<<<grd2d, blk2d>>>(W, H, ws.d_ftmp, ws.d_fsm, ws.d_fk, rad);
+            gpu_hessian_frangi_2d_kernel<<<grd2d, blk2d>>>(W, H, f_border, ws.d_fsm, ws.d_fr, ws.d_fa,
+                                                           s * s, inv_2b2, inv_2c2, si == 0 ? 1 : 0);
+        }
+
+        CUDA_CHECK(cudaMemset(ws.d_seed_cnt, 0, sizeof(int)));
+        int nx_s = (W - 2 * f_border + s_stride - 1) / s_stride;
+        int ny_s = (H - 2 * f_border + s_stride - 1) / s_stride;
+        if (nx_s > 0 && ny_s > 0) {
+            dim3 s_grd((nx_s + 15) / 16, (ny_s + 15) / 16);
+            gpupost::gpu_frangi_collect_seeds_kernel<<<s_grd, blk2d>>>(
+                W, H, f_border, s_stride, ws.d_fr, ws.d_seeds, ws.d_seed_cnt, gpupost::kMaxFrangiSeeds);
         }
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaMemcpy(h_frangi.data(),     d_fr, n_bin * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_frangi_ang.data(), d_fa, n_bin * sizeof(float), cudaMemcpyDeviceToHost));
-        cudaFree(d_as); cudaFree(d_ftmp); cudaFree(d_fsm); cudaFree(d_fr);
-        cudaFree(d_fa); cudaFree(d_fk);
     }
     res.frangi_gpu_ms = now_ms() - t_fr;
-    res.total_gpu_ms  = res.preproc_ms + res.mrt_gpu_ms + res.stats_gpu_ms + res.frangi_gpu_ms;
 
+    // 6. Compact Metadata-Only D2H (<20 KB total in batch mode vs 74,000 KB before!)
     double t_d2h = now_ms();
+    int h_peak_cnt = 0, h_psf_cnt = 0, h_seed_cnt = 0;
+    CUDA_CHECK(cudaMemcpy(&h_peak_cnt, ws.d_peak_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&h_psf_cnt,  ws.d_psf_cnt,  sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&h_seed_cnt, ws.d_seed_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+    h_peak_cnt = std::min(h_peak_cnt, gpupost::kMaxGpuPeaks);
+    h_psf_cnt  = std::min(h_psf_cnt,  gpupost::kMaxPsfTiles);
+    h_seed_cnt = std::min(h_seed_cnt, gpupost::kMaxFrangiSeeds);
+
+    std::vector<gpupost::GpuPeak> h_peaks(h_peak_cnt);
+    if (h_peak_cnt > 0) {
+        CUDA_CHECK(cudaMemcpy(h_peaks.data(), ws.d_peaks, h_peak_cnt * sizeof(gpupost::GpuPeak), cudaMemcpyDeviceToHost));
+    }
+    std::vector<float2> h_psf_e(h_psf_cnt);
+    if (h_psf_cnt > 0) {
+        CUDA_CHECK(cudaMemcpy(h_psf_e.data(), ws.d_psf_e, h_psf_cnt * sizeof(float2), cudaMemcpyDeviceToHost));
+    }
+
+    // Only copy full binned/sinogram arrays back to host when explicitly requested (single-image CLI / oracle mode)
     if (cfg.copy_arrays || cfg.run_oracle) {
         res.binned_img.resize(static_cast<size_t>(W) * H);
-        CUDA_CHECK(cudaMemcpy(res.binned_img.data(), d_bin, static_cast<size_t>(W) * H * sizeof(float), cudaMemcpyDeviceToHost));
+        res.mrt_sino.resize(n_sino);
+        res.mrt_len.resize(n_sino);
+        res.mrt_snr.resize(n_sino);
+        CUDA_CHECK(cudaMemcpy(res.binned_img.data(), ws.d_bin, static_cast<size_t>(W) * H * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(res.mrt_sino.data(),   ws.d_mrt, n_sino * sizeof(float),   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(res.mrt_len.data(),    ws.d_len, n_sino * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(res.mrt_snr.data(),    ws.d_snr, n_sino * sizeof(float),   cudaMemcpyDeviceToHost));
     }
-    res.mrt_sino.resize(n_sino);
-    res.mrt_len.resize(n_sino);
-    res.mrt_snr.resize(n_sino);
-    std::vector<float> h_mf_snr(n_sino), h_mf_sig(n_sino);
-    CUDA_CHECK(cudaMemcpy(res.mrt_sino.data(),   d_mrt, n_sino * sizeof(float),   cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(res.mrt_len.data(),    d_len, n_sino * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(res.mrt_snr.data(),    d_snr, n_sino * sizeof(float),   cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_mf_snr.data(),       d_mf_snr, n_sino * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_mf_sig.data(),       d_mf_sig, n_sino * sizeof(float), cudaMemcpyDeviceToHost));
     res.d2h_ms = now_ms() - t_d2h;
 
-    cudaDestroyTextureObject(tex_img);
-    cudaFreeArray(d_arr);
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    cudaFree(d_sci); cudaFree(d_dq); cudaFree(d_masked); cudaFree(d_bin);
-    cudaFree(d_cos_hi); cudaFree(d_cos_lo); cudaFree(d_sin_hi); cudaFree(d_sin_lo);
-    cudaFree(d_mrt); cudaFree(d_len); cudaFree(d_snr); cudaFree(d_mf_snr); cudaFree(d_mf_sig);
-
-    struct Peak { int r, t; float score; };
-    std::vector<Peak> cands;
-    for (int r = 1; r < P - 1; ++r) {
-        for (int t = 0; t < n_theta; ++t) {
-            float s = std::max(res.mrt_snr[static_cast<size_t>(r) * n_theta + t],
-                               h_mf_snr[static_cast<size_t>(r) * n_theta + t]);
-            if (s < cfg.snr_thresh) continue;
-            bool is_max = true;
-            for (int dr = -1; dr <= 1 && is_max; ++dr) {
-                for (int dt = -1; dt <= 1; ++dt) {
-                    if (dr == 0 && dt == 0) continue;
-                    int tt = (t + dt + n_theta) % n_theta;
-                    float nb = std::max(res.mrt_snr[static_cast<size_t>(r + dr) * n_theta + tt],
-                                        h_mf_snr[static_cast<size_t>(r + dr) * n_theta + tt]);
-                    if (nb > s) { is_max = false; break; }
-                }
-            }
-            if (is_max) cands.push_back({r, t, s});
-        }
+    // Tiny median of <=512 GPU-computed PSF quadrupole vectors (<0.005 ms)
+    res.psf_n_stars = h_psf_cnt;
+    if (h_psf_cnt >= 6) {
+        std::vector<float> v1(h_psf_cnt), v2(h_psf_cnt);
+        for (int i = 0; i < h_psf_cnt; ++i) { v1[i] = h_psf_e[i].x; v2[i] = h_psf_e[i].y; }
+        std::nth_element(v1.begin(), v1.begin() + h_psf_cnt / 2, v1.end());
+        std::nth_element(v2.begin(), v2.begin() + h_psf_cnt / 2, v2.end());
+        float me1 = v1[h_psf_cnt / 2], me2 = v2[h_psf_cnt / 2];
+        res.psf_coh_e = std::hypot(me1, me2);
+        double phi_deg = 0.5 * std::atan2(static_cast<double>(me2), static_cast<double>(me1)) * (180.0 / 3.14159265358979323846);
+        res.psf_coh_theta = static_cast<float>(std::fmod(90.0 - phi_deg + 360.0, 180.0));
     }
-    std::sort(cands.begin(), cands.end(), [](const Peak& a, const Peak& b) { return a.score > b.score; });
 
-    // Compute coherent PSF star-trailing diagnostics once per chip (<0.5 ms)
-    compute_coherent_psf_trailing(img, cfg.dq_ignore_mask, res.bg_median,
-                                  res.image_stddev / std::max(1.0f, static_cast<float>(bs)),
-                                  res.psf_n_stars, res.psf_coh_e, res.psf_coh_theta);
+    // 7. Deduplicate top <=16 candidate MRT peaks (<0.02 ms), then evaluate ALL profiles + segments on GPU!
+    std::sort(h_peaks.begin(), h_peaks.end(), [](const gpupost::GpuPeak& a, const gpupost::GpuPeak& b) {
+        return a.score > b.score;
+    });
 
+    std::vector<TrailDetection> cands;
+    std::vector<gpupost::GpuTrailReq> treqs;
+    cands.reserve(gpupost::kMaxTrailCands);
+    treqs.reserve(gpupost::kMaxTrailCands);
+
+    const float rho0      = static_cast<float>(P) * 0.5f - 0.5f;
+    const float dedup_rho = 72.0f / static_cast<float>(bs);
     int tid_num = 0;
-    const float rho0 = static_cast<float>(P) * 0.5f - 0.5f;
-    const float dedup_rho = 72.0f / static_cast<float>(bs); // 72 native px at all binsizes
-    const int   f_rad     = std::max(1, 4 / bs);            // +-4 native px Frangi crest sampling
-    for (const auto& pk : cands) {
+    for (const auto& pk : h_peaks) {
         float rho_px = static_cast<float>(pk.r) - rho0;
         float th_deg = static_cast<float>(pk.t) * cfg.dtheta_deg;
         bool dup = false;
-        for (const auto& ex : res.trails) {
-            float dth = std::fabs(th_deg - ex.theta_deg);
+        for (const auto& ex : cands) {
+            float dth  = std::fabs(th_deg - ex.theta_deg);
             float drho = std::fabs(rho_px - ex.rho_px);
-            if (dth > 90.0f) {
-                dth = 180.0f - dth;
-                drho = std::fabs(rho_px + ex.rho_px); // (theta=180-e, -rho) == (theta=e, +rho)
-            }
+            if (dth > 90.0f) { dth = 180.0f - dth; drho = std::fabs(rho_px + ex.rho_px); }
             if (dth <= 6.0f && drho <= dedup_rho) { dup = true; break; }
         }
         if (dup) continue;
@@ -1930,81 +1405,150 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
         td.theta_idx   = pk.t;
         td.rho_px      = rho_px;
         td.theta_deg   = th_deg;
-        td.mrt_val     = res.mrt_sino[static_cast<size_t>(pk.r) * n_theta + pk.t];
-        td.ray_length  = res.mrt_len[static_cast<size_t>(pk.r) * n_theta + pk.t];
+        td.mrt_val     = pk.mrt_val;
+        td.ray_length  = pk.ray_len;
         td.mrt_err     = 1.25f * res.image_stddev / std::sqrt(static_cast<float>(std::max(1, td.ray_length)));
-        td.snr         = res.mrt_snr[static_cast<size_t>(pk.r) * n_theta + pk.t];
-        td.mf_snr      = h_mf_snr[static_cast<size_t>(pk.r) * n_theta + pk.t];
-        td.mf_width_px = 2.35482f * h_mf_sig[static_cast<size_t>(pk.r) * n_theta + pk.t] * static_cast<float>(bs);
+        td.snr         = pk.snr;
+        td.mf_snr      = pk.mf_snr;
+        td.mf_width_px = 2.35482f * pk.mf_sig * static_cast<float>(bs);
         compute_streak_endpoints(rho_px, th_deg, W, H, td.x0_bin, td.y0_bin, td.x1_bin, td.y1_bin);
         td.x0_full = td.x0_bin * bs; td.y0_full = td.y0_bin * bs;
         td.x1_full = td.x1_bin * bs; td.y1_full = td.y1_bin * bs;
 
-        // Count distinct parallel sinogram peaks at the same theta (+-2 deg) across different rho -> detects trailed-star / moving-target frames!
-        {
-            std::vector<int> prhos;
-            float min_dr = 32.0f / static_cast<float>(bs);
-            int   min_bin = std::max(6, 24 / bs);
-            for (const auto& c2 : cands) {
-                if (c2.score < 10.0f) continue;
-                float t2 = static_cast<float>(c2.t) * cfg.dtheta_deg;
-                float r2 = static_cast<float>(c2.r) - rho0;
-                float dth = std::fabs(t2 - th_deg);
-                float dr  = std::fabs(r2 - rho_px);
-                if (dth > 90.0f) { dth = 180.0f - dth; dr = std::fabs(r2 + rho_px); }
-                if (dth <= 2.0f && dr >= min_dr) {
-                    bool seen = false;
-                    for (int pr : prhos) if (std::abs(pr - c2.r) < min_bin) { seen = true; break; }
-                    if (!seen) prhos.push_back(c2.r);
-                }
-            }
-            td.parallel_peaks = static_cast<int>(prhos.size());
+        gpupost::GpuTrailReq rq{td.x0_full, td.y0_full, td.x1_full, td.y1_full,
+                                td.x0_bin,  td.y0_bin,  td.x1_bin,  td.y1_bin};
+        cands.push_back(td);
+        treqs.push_back(rq);
+        if (static_cast<int>(cands.size()) >= gpupost::kMaxTrailCands) break;
+    }
+
+    double t_post_gpu = now_ms();
+    int n_cands = static_cast<int>(cands.size());
+    if (n_cands > 0) {
+        CUDA_CHECK(cudaMemcpy(ws.d_treqs, treqs.data(), n_cands * sizeof(gpupost::GpuTrailReq), cudaMemcpyHostToDevice));
+        dim3 prof_grd(gpupost::kProfN, n_cands);
+        gpupost::gpu_trail_profile_kernel<<<prof_grd, 128>>>(
+            src_w, src_h, ws.d_sci, ws.d_dq, bad_mask, res.bg_median,
+            ws.d_treqs, n_cands, ws.d_tprofs);
+        const int f_rad = std::max(1, 4 / bs);
+        gpupost::gpu_trail_meta_kernel<<<n_cands, 128>>>(
+            src_w, src_h, ws.d_dq, bad_mask, W, H, bs, f_rad, ws.d_fr,
+            ws.d_treqs, n_cands, ws.d_tmeta);
+
+        std::vector<float> h_profs(static_cast<size_t>(n_cands) * gpupost::kProfN);
+        std::vector<gpupost::GpuTrailMeta> h_meta(n_cands);
+        CUDA_CHECK(cudaMemcpy(h_profs.data(), ws.d_tprofs, h_profs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_meta.data(),  ws.d_tmeta,  n_cands * sizeof(gpupost::GpuTrailMeta), cudaMemcpyDeviceToHost));
+
+        std::vector<gpupost::GpuSegReq> sreqs(n_cands);
+        int any_seg = 0;
+        for (int i = 0; i < n_cands; ++i) {
+            cands[i].bad_dq_frac  = h_meta[i].bad_dq_frac;
+            cands[i].frangi_score = h_meta[i].frangi_score;
+            fit_1d_gaussian_profile_host(h_profs.data() + static_cast<size_t>(i) * gpupost::kProfN,
+                                         src_w, src_h, bs, cands[i], sreqs[i]);
+            any_seg |= sreqs[i].run_segs;
         }
 
-        // Sample 2D Frangi ridge confidence along the candidate MRT line (skipping saturated star pixels!)
-        {
-            float fsum = 0.0f; int fcnt = 0;
-            for (int k = 0; k < 64; ++k) {
-                float fr = (k + 0.5f) / 64.0f;
-                int bx = static_cast<int>(std::lround(td.x0_bin + fr * (td.x1_bin - td.x0_bin)));
-                int by = static_cast<int>(std::lround(td.y0_bin + fr * (td.y1_bin - td.y0_bin)));
-                if (bx >= f_rad && bx < W - f_rad && by >= f_rad && by < H - f_rad) {
-                    int nx0 = std::clamp(bx * bs, 0, src_w - 1);
-                    int ny0 = std::clamp(by * bs, 0, src_h - 1);
-                    uint16_t dq0 = static_cast<uint16_t>(img.dq[static_cast<size_t>(ny0) * src_w + nx0]);
-                    if ((dq0 & (256u | 2048u)) != 0u) continue;
-                    float best = 0.0f;
-                    for (int dy = -f_rad; dy <= f_rad; ++dy)
-                        for (int dx = -f_rad; dx <= f_rad; ++dx)
-                            best = std::max(best, h_frangi[(by + dy) * W + (bx + dx)]);
-                    fsum += best; ++fcnt;
-                }
-            }
-            td.frangi_score = (fcnt > 0) ? (fsum / static_cast<float>(fcnt)) : 0.0f;
+        std::vector<gpupost::GpuSegOut> souts(static_cast<size_t>(n_cands) * 10);
+        if (any_seg) {
+            CUDA_CHECK(cudaMemcpy(ws.d_sreqs, sreqs.data(), n_cands * sizeof(gpupost::GpuSegReq), cudaMemcpyHostToDevice));
+            dim3 seg_grd(10, n_cands);
+            gpupost::gpu_trail_segments_kernel<<<seg_grd, 128>>>(
+                src_w, src_h, ws.d_sci, ws.d_dq, bad_mask, res.bg_median,
+                ws.d_sreqs, n_cands, ws.d_souts);
+            CUDA_CHECK(cudaMemcpy(souts.data(), ws.d_souts, souts.size() * sizeof(gpupost::GpuSegOut), cudaMemcpyDeviceToHost));
         }
 
-        // Native-resolution 1D Gaussian profile fitting + STScI cubic baseline + centroid tracking + PSF check
-        fit_native_trail_profile(img, cfg.dq_ignore_mask, res.bg_median, bs, cfg.max_width_px,
-                                 res.psf_n_stars, res.psf_coh_e, res.psf_coh_theta, td);
-        if (td.confirmed || td.persistence >= 0.45f || td.snr >= 12.0f) {
-            res.trails.push_back(td);
-            if (res.trails.size() >= 10) break;
+        for (int i = 0; i < n_cands; ++i) {
+            finalize_trail_from_gpu_segments(img, cfg.max_width_px,
+                                             res.psf_n_stars, res.psf_coh_e, res.psf_coh_theta,
+                                             souts.data() + static_cast<size_t>(i) * 10, cands[i]);
+            if (cands[i].confirmed || cands[i].persistence >= 0.45f || cands[i].snr >= 12.0f) {
+                res.trails.push_back(cands[i]);
+                if (res.trails.size() >= 10) break;
+            }
         }
     }
 
-    // Extract strictly curved close-pass satellite/asteroid arcs from 2D Frangi map (after MRT to avoid straight-trail overlap!)
-    extract_curved_frangi_arcs(img, cfg.dq_ignore_mask, h_frangi, h_frangi_ang, W, H, bs, img.sci_ext,
-                               img.mtflag, res.psf_coh_e, res.trails, res.curved_arcs);
-
-    if (!cfg.run_oracle) {
-        if (!cfg.copy_arrays) {
-            res.mrt_sino.clear(); res.mrt_sino.shrink_to_fit();
-            res.mrt_len.clear();  res.mrt_len.shrink_to_fit();
-            res.mrt_snr.clear();  res.mrt_snr.shrink_to_fit();
+    // 8. GPU Parallel Curved-Arc Marcher (ZERO bytes of Frangi maps copied to CPU!)
+    if (h_seed_cnt >= 40 && !img.mtflag && res.psf_coh_e < 0.30f && !is_bad_guiding_or_scan(img)) {
+        std::vector<gpupost::GpuFrangiSeed> h_seeds(h_seed_cnt);
+        CUDA_CHECK(cudaMemcpy(h_seeds.data(), ws.d_seeds, h_seed_cnt * sizeof(gpupost::GpuFrangiSeed), cudaMemcpyDeviceToHost));
+        std::sort(h_seeds.begin(), h_seeds.end(), [](const gpupost::GpuFrangiSeed& a, const gpupost::GpuFrangiSeed& b) {
+            return a.v > b.v;
+        });
+        std::vector<gpupost::GpuFrangiSeed> sel;
+        sel.reserve(gpupost::kMaxMarchSeeds);
+        float min_sep2 = (16.0f * bscale) * (16.0f * bscale);
+        for (const auto& sd : h_seeds) {
+            bool close = false;
+            for (const auto& s2 : sel) {
+                float dx = static_cast<float>(sd.x - s2.x), dy = static_cast<float>(sd.y - s2.y);
+                if (dx * dx + dy * dy < min_sep2) { close = true; break; }
+            }
+            if (!close) {
+                sel.push_back(sd);
+                if (static_cast<int>(sel.size()) >= gpupost::kMaxMarchSeeds) break;
+            }
         }
-        return true;
+        std::vector<gpupost::GpuMrtLine> mlines;
+        for (const auto& t : res.trails) {
+            if (t.confirmed && static_cast<int>(mlines.size()) < gpupost::kMaxTrailCands) {
+                mlines.push_back({t.x0_full, t.y0_full, t.x1_full, t.y1_full});
+            }
+        }
+        if (!sel.empty()) {
+            CUDA_CHECK(cudaMemcpy(ws.d_sel_seeds, sel.data(), sel.size() * sizeof(gpupost::GpuFrangiSeed), cudaMemcpyHostToDevice));
+            if (!mlines.empty()) {
+                CUDA_CHECK(cudaMemcpy(ws.d_mrt_lines, mlines.data(), mlines.size() * sizeof(gpupost::GpuMrtLine), cudaMemcpyHostToDevice));
+            }
+            CUDA_CHECK(cudaMemset(ws.d_arc_cnt, 0, sizeof(int)));
+            int n_sel = static_cast<int>(sel.size());
+            float step_sz = 2.0f * bscale;
+            int snap_rad  = std::max(3, static_cast<int>(std::lround(3.0f * bscale)));
+            gpupost::gpu_frangi_march_arcs_kernel<<<(n_sel + 31) / 32, 32>>>(
+                src_w, src_h, ws.d_dq, bad_mask, W, H, bs, f_border, step_sz, snap_rad,
+                ws.d_fr, ws.d_fa, ws.d_sel_seeds, n_sel, ws.d_mrt_lines, static_cast<int>(mlines.size()),
+                ws.d_march_pts, ws.d_arcs, ws.d_arc_cnt, gpupost::kMaxGpuArcs);
+            int h_arc_cnt = 0;
+            CUDA_CHECK(cudaMemcpy(&h_arc_cnt, ws.d_arc_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+            h_arc_cnt = std::min(h_arc_cnt, gpupost::kMaxGpuArcs);
+            if (h_arc_cnt > 0) {
+                std::vector<gpupost::GpuArcOut> harcs(h_arc_cnt);
+                CUDA_CHECK(cudaMemcpy(harcs.data(), ws.d_arcs, h_arc_cnt * sizeof(gpupost::GpuArcOut), cudaMemcpyDeviceToHost));
+                std::sort(harcs.begin(), harcs.end(), [](const gpupost::GpuArcOut& a, const gpupost::GpuArcOut& b) {
+                    return a.span_nat * a.mean_r > b.span_nat * b.mean_r;
+                });
+                int arc_id = 0;
+                for (const auto& ao : harcs) {
+                    float mx = 0.5f * (ao.x0_full + ao.x1_full);
+                    float my = 0.5f * (ao.y0_full + ao.y1_full);
+                    bool dup = false;
+                    for (const auto& ex : res.curved_arcs) {
+                        float emx = 0.5f * (ex.x0_full + ex.x1_full);
+                        float emy = 0.5f * (ex.y0_full + ex.y1_full);
+                        if (std::hypot(mx - emx, my - emy) < 150.0f) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    CurvedArcDetection ca;
+                    ca.id = ++arc_id; ca.sci_ext = img.sci_ext; ca.npix_bin = ao.npix;
+                    ca.span_full_px = ao.span_nat; ca.sagitta_px = ao.sag_nat;
+                    ca.bend_deg = ao.bend_deg; ca.fit_rms_px = ao.rms_nat;
+                    ca.tang_agree = ao.agree; ca.mean_frangi = ao.mean_r;
+                    ca.x0_full = ao.x0_full; ca.y0_full = ao.y0_full;
+                    ca.x1_full = ao.x1_full; ca.y1_full = ao.y1_full;
+                    res.curved_arcs.push_back(ca);
+                    if (res.curved_arcs.size() >= 5) break;
+                }
+            }
+        }
     }
+    res.total_gpu_ms = res.preproc_ms + res.mrt_gpu_ms + res.stats_gpu_ms + res.frangi_gpu_ms + (now_ms() - t_post_gpu);
 
+    if (!cfg.run_oracle) return true;
+
+    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
     const int n_bench_angles = 8;
     int step_t = std::max(1, n_theta / n_bench_angles);
     int checked = 0, len_mism = 0;

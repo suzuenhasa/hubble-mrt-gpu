@@ -106,7 +106,8 @@ static int run_manifest_batch(
     if (total == 0) return 0;
 
     std::vector<int> exts_to_run = (sci_ext > 0) ? std::vector<int>{sci_ext} : std::vector<int>{1, 4};
-    int range_threads = (n_workers >= 4) ? 2 : 4;
+    // Keep 1 persistent TLS Keep-Alive connection per worker when workers >= 4 (0 repeated TLS handshakes!)
+    int range_threads = (n_workers >= 4) ? 1 : 4;
 
     // Bounded producer-consumer queue (max 5 decoded exposures in RAM ~600 MB)
     constexpr size_t kMaxQueue = 5;

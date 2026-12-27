@@ -24,8 +24,10 @@ struct HstImageHost {
     uint64_t    bytes_streamed = 0;
     uint64_t    file_total_bytes = 0;
     double      stream_ms    = 0.0;
-    std::vector<float>   sci; // [height * width] big-endian decoded to host FP32
-    std::vector<int16_t> dq;  // [height * width] big-endian decoded to host int16
+    std::vector<uint8_t> raw_sci_be; // Raw big-endian float32 FITS bytes directly from S3 (swapped on GPU!)
+    std::vector<uint8_t> raw_dq_be;  // Raw big-endian int16 FITS bytes directly from S3 (swapped on GPU!)
+    std::vector<float>   sci; // Optional host FP32 fallback (empty in zero-CPU-touch streaming mode)
+    std::vector<int16_t> dq;  // Optional host int16 fallback (empty in zero-CPU-touch streaming mode)
     std::vector<std::string> wcs_cards; // Verbatim 80-byte WCS/SIP/metadata FITS cards from input SCI HDU
 };
 
