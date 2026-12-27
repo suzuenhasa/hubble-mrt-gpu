@@ -25,9 +25,11 @@ using namespace hubblemrt;
 
 static constexpr const char* kDetectorVersion = "v6.2.1";
 
-static bool file_is_nonempty(const std::string& path) {
+static long long mask_file_bytes(const std::string& path) {
     struct stat st{};
-    return (::stat(path.c_str(), &st) == 0 && st.st_size > 0);
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size % 2880 != 0) return 0;
+    return static_cast<long long>(st.st_size);
 }
 
 static bool is_complete_json_object(const std::string& line) {
@@ -196,7 +198,24 @@ static bool write_trail_mask_fits(
         fitsout::write_header_block(mf, cards);
         fitsout::write_u8(mf, mask.data(), mask.size());
     }
+    mf.close();
     return static_cast<bool>(mf);
+}
+
+// Publish only a closed, complete file. The temporary file is on the same filesystem.
+static bool publish_batch_mask(const std::string& path,
+                               const std::vector<HstImageHost>& chips,
+                               const std::vector<MrtRunResult>& runs,
+                               long long& bytes) {
+    std::string tmp = path + ".part.XXXXXX";
+    int fd = ::mkstemp(&tmp[0]);
+    if (fd < 0) return false;
+    if (::close(fd) == 0 && write_trail_mask_fits(tmp, chips, runs)) {
+        bytes = mask_file_bytes(tmp);
+        if (bytes > 0 && std::rename(tmp.c_str(), path.c_str()) == 0) return true;
+    }
+    std::remove(tmp.c_str());
+    return false;
 }
 
 static int run_manifest_batch(
@@ -206,6 +225,7 @@ static int run_manifest_batch(
 {
     std::unordered_set<std::string> done_ids;
     bool has_existing_meta = false;
+    bool needs_separator = false;
     size_t n_prev_failed = 0;
     if (resume) {
         std::ifstream prev(out_jsonl, std::ios::binary);
@@ -214,6 +234,7 @@ static int run_manifest_batch(
             std::streamoff last_good_pos = 0;
             bool saw_truncated_tail = false;
             while (std::getline(prev, line)) {
+                const bool unterminated = prev.eof();
                 std::streamoff cur_pos = prev.tellg();
                 if (cur_pos < 0) {
                     prev.clear();
@@ -222,11 +243,22 @@ static int run_manifest_batch(
                 }
                 if (line.empty()) { last_good_pos = cur_pos; continue; }
                 if (!is_complete_json_object(line)) {
+                    // A newline-terminated broken record may have valid rows after it.
+                    if (!unterminated || prev.bad()) {
+                        std::fprintf(stderr, "[batch] Corrupt checkpoint record. Refusing to truncate %s\n",
+                                     out_jsonl.c_str());
+                        return 1;
+                    }
                     saw_truncated_tail = true;
                     break;
                 }
                 last_good_pos = cur_pos;
+                needs_separator = unterminated;
                 if (line.find("\"_meta\":true") != std::string::npos) {
+                    if (has_existing_meta) {
+                        std::fprintf(stderr, "[batch] Duplicate checkpoint metadata\n");
+                        return 1;
+                    }
                     has_existing_meta = true;
                     std::string m_ver, m_bs, m_dt, m_ex, m_se;
                     if (!extract_json_str(line, "version", m_ver) || m_ver != kDetectorVersion) {
@@ -234,39 +266,58 @@ static int run_manifest_batch(
                                      m_ver.empty() ? "<missing>" : m_ver.c_str(), kDetectorVersion);
                         return 1;
                     }
-                    if (extract_json_token(line, "binsize", m_bs) && std::atoi(m_bs.c_str()) != binsize) {
+                    if (!extract_json_token(line, "binsize", m_bs) || std::atoi(m_bs.c_str()) != binsize) {
                         std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint binsize=%s != requested %d\n",
                                      m_bs.c_str(), binsize);
                         return 1;
                     }
-                    if (extract_json_token(line, "dtheta", m_dt) && std::fabs(std::atof(m_dt.c_str()) - static_cast<double>(dtheta)) > 1e-3) {
+                    if (!extract_json_token(line, "dtheta", m_dt) || std::fabs(std::atof(m_dt.c_str()) - static_cast<double>(dtheta)) > 1e-3) {
                         std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint dtheta=%s != requested %.3f\n",
                                      m_dt.c_str(), dtheta);
                         return 1;
                     }
-                    if (extract_json_token(line, "exact_mrt", m_ex) && ((m_ex == "true") != exact_mrt)) {
+                    if (!extract_json_token(line, "exact_mrt", m_ex) || ((m_ex == "true") != exact_mrt)) {
                         std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint exact_mrt=%s != requested %s\n",
                                      m_ex.c_str(), exact_mrt ? "true" : "false");
                         return 1;
                     }
-                    if (extract_json_token(line, "sci_ext", m_se) && std::atoi(m_se.c_str()) != sci_ext) {
+                    if (!extract_json_token(line, "sci_ext", m_se) || std::atoi(m_se.c_str()) != sci_ext) {
                         std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint sci_ext=%s != requested %d\n",
                                      m_se.c_str(), sci_ext);
                         return 1;
                     }
                     continue;
                 }
+                if (!has_existing_meta) {
+                    std::fprintf(stderr, "[batch] Missing checkpoint metadata before observations\n");
+                    return 1;
+                }
                 std::string oid, st;
                 if (extract_json_str(line, "obs_id", oid) && extract_json_str(line, "status", st)) {
+                    // Match cross_check_visits.py: the most recent attempt supersedes older ones.
+                    done_ids.erase(oid);
                     if (st == "ok") {
-                        bool mask_ok = write_masks_dir.empty() ||
-                                       file_is_nonempty(write_masks_dir + "/" + oid + "_mask.fits");
+                        bool mask_ok = write_masks_dir.empty();
+                        if (!mask_ok) {
+                            // Old rows without a recorded size need one mask refresh.
+                            std::string expected;
+                            const auto bytes = mask_file_bytes(write_masks_dir + "/" + oid + "_mask.fits");
+                            mask_ok = bytes > 0 && extract_json_token(line, "mask_bytes", expected)
+                                      && expected == std::to_string(bytes);
+                        }
                         if (mask_ok) done_ids.insert(oid);
                         else ++n_prev_failed; // mask requested but missing: re-run cleanly!
                     } else {
                         ++n_prev_failed; // failed rows will be cleanly retried!
                     }
+                } else {
+                    std::fprintf(stderr, "[batch] Missing obs_id/status in checkpoint row\n");
+                    return 1;
                 }
+            }
+            if (prev.bad()) {
+                std::fprintf(stderr, "[batch] Error reading checkpoint %s\n", out_jsonl.c_str());
+                return 1;
             }
             prev.close();
             if (saw_truncated_tail) {
@@ -330,6 +381,11 @@ static int run_manifest_batch(
         std::fprintf(stderr, "[batch] Cannot open output file: %s\n", out_jsonl.c_str());
         return 1;
     }
+    if (needs_separator) {
+        out << '\n';
+        out.flush();
+        if (!out) return 1;
+    }
     if (!resume || !has_existing_meta) {
         out << "{\"_meta\":true,\"version\":\"" << kDetectorVersion << "\",\"binsize\":" << binsize
             << ",\"dtheta\":" << std::fixed << std::setprecision(3) << dtheta
@@ -355,6 +411,17 @@ static int run_manifest_batch(
     std::atomic<int> active_producers{n_workers};
     std::atomic<bool> abort_flag{false};
 
+    // Change wait predicates under q_mtx so the notification cannot fall
+    // between a waiter's predicate check and its transition to sleep.
+    auto cancel_producers = [&]() {
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            abort_flag.store(true);
+        }
+        cv_not_full.notify_all();
+        cv_not_empty.notify_all();
+    };
+
     std::vector<std::thread> producers;
     for (int w = 0; w < n_workers; ++w) {
         producers.emplace_back([&]() {
@@ -377,6 +444,7 @@ static int run_manifest_batch(
                 lk.unlock();
                 cv_not_empty.notify_one();
             }
+            std::lock_guard<std::mutex> lk(q_mtx);
             if (active_producers.fetch_sub(1) == 1) {
                 cv_not_empty.notify_all();
             }
@@ -423,9 +491,7 @@ static int run_manifest_batch(
             if (!out) {
                 std::fprintf(stderr, "[batch] I/O write/flush failure on %s\n", out_jsonl.c_str());
                 io_error = true;
-                abort_flag.store(true);
-                cv_not_full.notify_all();
-                cv_not_empty.notify_all();
+                cancel_producers();
                 break;
             }
         } else {
@@ -436,6 +502,7 @@ static int run_manifest_batch(
             bool gpu_ok = true;
             double exp_gpu_ms = 0.0;
             double exp_mask_ms = 0.0;
+            long long exp_mask_bytes = 0;
             int exp_confirmed = 0;
             std::vector<TrailDetection> all_trails;
             std::vector<CurvedArcDetection> all_arcs;
@@ -462,12 +529,10 @@ static int run_manifest_batch(
             if (gpu_ok && !write_masks_dir.empty()) {
                 auto tm0 = std::chrono::steady_clock::now();
                 std::string mpath = write_masks_dir + "/" + pe.item.obs_id + "_mask.fits";
-                if (!write_trail_mask_fits(mpath, pe.chips, chip_runs)) {
+                if (!publish_batch_mask(mpath, pe.chips, chip_runs, exp_mask_bytes)) {
                     std::fprintf(stderr, "[batch] Failed writing mask FITS: %s\n", mpath.c_str());
                     io_error = true;
-                    abort_flag.store(true);
-                    cv_not_full.notify_all();
-                    cv_not_empty.notify_all();
+                    cancel_producers();
                     break;
                 }
                 exp_mask_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
@@ -497,6 +562,7 @@ static int run_manifest_batch(
                    << ",\"io_ms\":" << pe.io_ms
                    << ",\"gpu_ms\":" << exp_gpu_ms
                    << ",\"mask_ms\":" << exp_mask_ms
+                   << ",\"mask_bytes\":" << exp_mask_bytes
                    << ",\"stage_sum_ms\":" << (pe.io_ms + exp_gpu_ms + exp_mask_ms)
                    << ",\"bg_med\":" << (bg_meds.empty() ? 0.0f : bg_meds[0])
                    << ",\"img_std\":" << (img_stds.empty() ? 0.0f : img_stds[0])
@@ -562,9 +628,7 @@ static int run_manifest_batch(
             if (!out) {
                 std::fprintf(stderr, "[batch] I/O write/flush failure on %s\n", out_jsonl.c_str());
                 io_error = true;
-                abort_flag.store(true);
-                cv_not_full.notify_all();
-                cv_not_empty.notify_all();
+                cancel_producers();
                 break;
             }
         }

@@ -149,6 +149,43 @@ with tempfile.TemporaryDirectory() as td:
     assert "Queued: 1 exposures" in rc5.stdout, f"Expected mock0 to be re-queued when mask is missing! stdout={rc5.stdout}"
     print("  [PASS] Resume guard rejected binsize/dtheta/version mismatches & re-queued missing --write-masks-dir outputs")
 
+    # Use a missing local file so retries are deterministic and require no GPU or network.
+    import json
+    from pathlib import Path
+    log = Path(ckpt1)
+    header = log.read_text().splitlines()[0] + "\n"
+    ok = '{"obs_id":"mock0","status":"ok","mask_bytes":8640}'
+    other = '{"obs_id":"other","status":"ok"}'
+    def check_resume(body, queued, masks=False):
+        log.write_text(body)
+        cmd = ["./hubble-mrt-gpu", "--manifest", mf1, "--out-jsonl", ckpt1, "--resume", "--binsize", "2"]
+        if masks:
+            cmd += ["--write-masks-dir", empty_masks]
+        run = subprocess.run(cmd, timeout=10, capture_output=True, text=True)
+        if queued is None:
+            assert run.returncode != 0 and log.read_text() == body, (run, log.read_text())
+            return
+        assert run.returncode == 0 and f"Queued: {queued} exposures" in run.stdout, run
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        if queued:
+            assert records[-1]["obs_id"] == "mock0" and records[-1]["status"] == "stream_fail"
+        else:
+            assert log.read_text() == body
+        return records
+
+    check_resume(ok + "\n", None)
+    check_resume(header.replace(',"binsize":2', '') + ok + "\n", None)
+    check_resume(header + '{"obs_id":\n' + ok + "\n", None)
+    assert len(check_resume(header + other, 1)) == 3
+    assert len(check_resume(header + other + '\n{"obs_id":', 1)) == 3
+    check_resume(header + ok + '\n{"obs_id":"mock0","status":"stream_fail"}\n', 1)
+    fake = Path(empty_masks) / "mock0_mask.fits"
+    for size, queued in [(1, 1), (5760, 1), (8640, 0)]:
+        fake.write_bytes(b"x" * size)
+        check_resume(header + ok + "\n", queued, masks=True)
+    check_resume(header + '{"obs_id":"mock0","status":"ok"}\n', 1, masks=True)
+    print("  [PASS] Resume metadata, JSONL boundaries, latest attempt and mask length")
+
 # 5e. Dominant-axis sampling duplicate-coordinate check (including diagonal power-of-2 ties-to-even!)
 import numpy as np
 for x0, y0, x1, y1 in [(0.0, 500.0, 500.0, 0.0), (0.0, 700.0, 700.0, 0.0), (0.0, 900.0, 900.0, 0.0),
