@@ -2,13 +2,21 @@
 #include "mrt_types.hpp"
 #include "fits_writer.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 using namespace hubblemrt;
@@ -23,6 +31,265 @@ static std::string json_esc(const std::string& s) {
     return out;
 }
 
+struct ManifestItem {
+    std::string obs_id;
+    std::string instrument;
+    std::string s3_url;
+};
+
+struct PrefetchedExposure {
+    ManifestItem item;
+    bool stream_ok = false;
+    std::vector<HstImageHost> chips;
+};
+
+static int run_manifest_batch(
+    const std::string& manifest_path, const std::string& out_jsonl,
+    bool resume, int n_workers, int sci_ext, int binsize, float dtheta)
+{
+    std::unordered_set<std::string> done_ids;
+    if (resume) {
+        std::ifstream prev(out_jsonl);
+        std::string line;
+        while (std::getline(prev, line)) {
+            size_t p = line.find("\"obs_id\":\"");
+            if (p != std::string::npos) {
+                p += 10;
+                size_t q = line.find('"', p);
+                if (q != std::string::npos) done_ids.insert(line.substr(p, q - p));
+            }
+        }
+        if (!done_ids.empty()) {
+            std::printf("[batch] Resuming from %s: %zu exposures already completed (skipping).\n",
+                        out_jsonl.c_str(), done_ids.size());
+        }
+    }
+
+    std::vector<ManifestItem> todo;
+    {
+        std::ifstream mf(manifest_path);
+        if (!mf) {
+            std::fprintf(stderr, "[batch] Cannot open manifest: %s\n", manifest_path.c_str());
+            return 1;
+        }
+        std::string line;
+        while (std::getline(mf, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            std::stringstream ss(line);
+            std::string c0, c1, c2;
+            std::getline(ss, c0, '\t');
+            std::getline(ss, c1, '\t');
+            std::getline(ss, c2, '\t');
+            if (c0 == "obs_id" || c0 == "observation_id") continue; // header
+            ManifestItem it;
+            if (!c2.empty()) { it.obs_id = c0; it.instrument = c1; it.s3_url = c2; }
+            else if (!c1.empty()) { it.obs_id = c0; it.s3_url = c1; }
+            else {
+                it.s3_url = c0;
+                size_t sl = c0.rfind('/');
+                it.obs_id = (sl != std::string::npos) ? c0.substr(sl + 1) : c0;
+            }
+            if (done_ids.count(it.obs_id)) continue;
+            todo.push_back(std::move(it));
+        }
+    }
+
+    const size_t total = todo.size();
+    std::printf("===========================================================================\n");
+    std::printf("  hubble-mrt-gpu BATCH SCANNER (Zero-Disk S3 Prefetch -> Pure-CUDA MRT)\n");
+    std::printf("  Queued: %zu exposures | Workers: %d | binsize=%d | dtheta=%.2f deg\n",
+                total, n_workers, binsize, dtheta);
+    std::printf("  Output: %s (append/flush per exposure)\n", out_jsonl.c_str());
+    std::printf("===========================================================================\n");
+    std::fflush(stdout);
+    if (total == 0) return 0;
+
+    std::vector<int> exts_to_run = (sci_ext > 0) ? std::vector<int>{sci_ext} : std::vector<int>{1, 4};
+    int range_threads = (n_workers >= 4) ? 2 : 4;
+
+    // Bounded producer-consumer queue (max 5 decoded exposures in RAM ~600 MB)
+    constexpr size_t kMaxQueue = 5;
+    std::mutex q_mtx;
+    std::condition_variable cv_not_full, cv_not_empty;
+    std::deque<PrefetchedExposure> queue;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<int> active_producers{n_workers};
+
+    std::vector<std::thread> producers;
+    for (int w = 0; w < n_workers; ++w) {
+        producers.emplace_back([&]() {
+            while (true) {
+                size_t idx = next_idx.fetch_add(1);
+                if (idx >= total) break;
+                PrefetchedExposure pe;
+                pe.item = todo[idx];
+                pe.stream_ok = stream_hst_acs_s3_multi(pe.item.s3_url, exts_to_run, pe.chips, true, range_threads);
+                std::unique_lock<std::mutex> lk(q_mtx);
+                cv_not_full.wait(lk, [&]() { return queue.size() < kMaxQueue; });
+                queue.push_back(std::move(pe));
+                lk.unlock();
+                cv_not_empty.notify_one();
+            }
+            if (active_producers.fetch_sub(1) == 1) {
+                cv_not_empty.notify_all();
+            }
+        });
+    }
+
+    std::ofstream out(out_jsonl, resume ? (std::ios::out | std::ios::app) : std::ios::out);
+    if (!out) {
+        std::fprintf(stderr, "[batch] Cannot open output file: %s\n", out_jsonl.c_str());
+        for (auto& th : producers) th.join();
+        return 1;
+    }
+
+    auto t_start = std::chrono::steady_clock::now();
+    size_t n_done = 0, n_ok = 0, n_fail = 0, n_with_trail = 0, n_total_trails = 0;
+    uint64_t total_stream_bytes = 0;
+    double total_gpu_ms = 0.0;
+
+    MrtConfig cfg;
+    cfg.binsize     = binsize;
+    cfg.dtheta_deg  = dtheta;
+    cfg.min_length  = (binsize == 4) ? 50 : ((binsize == 2) ? 100 : 200);
+    cfg.snr_thresh  = 6.0f;
+    cfg.run_oracle  = false;
+    cfg.copy_arrays = false;
+
+    while (true) {
+        PrefetchedExposure pe;
+        {
+            std::unique_lock<std::mutex> lk(q_mtx);
+            cv_not_empty.wait(lk, [&]() { return !queue.empty() || active_producers.load() == 0; });
+            if (queue.empty() && active_producers.load() == 0) break;
+            pe = std::move(queue.front());
+            queue.pop_front();
+        }
+        cv_not_full.notify_one();
+
+        ++n_done;
+        std::ostringstream js;
+        js << std::fixed << std::setprecision(3);
+
+        if (!pe.stream_ok || pe.chips.empty()) {
+            ++n_fail;
+            js << "{\"obs_id\":\"" << json_esc(pe.item.obs_id)
+               << "\",\"instrument\":\"" << json_esc(pe.item.instrument)
+               << "\",\"status\":\"stream_fail\",\"n_confirmed\":0,\"trails\":[]}\n";
+            out << js.str();
+            out.flush();
+        } else {
+            uint64_t exp_bytes = 0;
+            for (const auto& c : pe.chips) exp_bytes += c.bytes_streamed;
+            total_stream_bytes += exp_bytes;
+
+            bool gpu_ok = true;
+            double exp_gpu_ms = 0.0;
+            int exp_confirmed = 0;
+            std::vector<TrailDetection> all_trails;
+            std::vector<float> bg_meds, img_stds;
+            int psf_n = 0; float psf_e = 0.0f, psf_th = 0.0f;
+
+            for (const auto& chip : pe.chips) {
+                MrtRunResult r;
+                if (!run_hubble_mrt_gpu(chip, cfg, r)) { gpu_ok = false; break; }
+                exp_gpu_ms += r.total_gpu_ms;
+                bg_meds.push_back(r.bg_median);
+                img_stds.push_back(r.image_stddev);
+                if (r.psf_n_stars > psf_n) { psf_n = r.psf_n_stars; psf_e = r.psf_coh_e; psf_th = r.psf_coh_theta; }
+                for (const auto& t : r.trails) {
+                    if (t.confirmed) ++exp_confirmed;
+                    all_trails.push_back(t);
+                }
+            }
+
+            if (!gpu_ok) {
+                ++n_fail;
+                js << "{\"obs_id\":\"" << json_esc(pe.item.obs_id)
+                   << "\",\"instrument\":\"" << json_esc(pe.item.instrument)
+                   << "\",\"status\":\"gpu_fail\",\"n_confirmed\":0,\"trails\":[]}\n";
+            } else {
+                ++n_ok;
+                total_gpu_ms += exp_gpu_ms;
+                if (exp_confirmed > 0) { ++n_with_trail; n_total_trails += exp_confirmed; }
+                const auto& c0 = pe.chips[0];
+                std::string inst_out = !pe.item.instrument.empty() ? pe.item.instrument : c0.instrument;
+                js << "{\"obs_id\":\"" << json_esc(pe.item.obs_id)
+                   << "\",\"instrument\":\"" << json_esc(inst_out)
+                   << "\",\"date_obs\":\"" << json_esc(c0.date_obs)
+                   << "\",\"exptime_s\":" << c0.exptime_s
+                   << ",\"filter\":\"" << json_esc(c0.filter_name)
+                   << "\",\"target\":\"" << json_esc(c0.object_name)
+                   << "\",\"shape\":[" << c0.height << "," << c0.width << "]"
+                   << ",\"n_chips\":" << pe.chips.size()
+                   << ",\"stream_mb\":" << (exp_bytes / 1e6)
+                   << ",\"gpu_ms\":" << exp_gpu_ms
+                   << ",\"bg_med\":" << (bg_meds.empty() ? 0.0f : bg_meds[0])
+                   << ",\"img_std\":" << (img_stds.empty() ? 0.0f : img_stds[0])
+                   << ",\"mtflag\":" << (c0.mtflag ? 1 : 0)
+                   << ",\"psf_n\":" << psf_n
+                   << ",\"psf_e\":" << psf_e
+                   << ",\"psf_th\":" << psf_th
+                   << ",\"status\":\"ok\",\"n_confirmed\":" << exp_confirmed
+                   << ",\"trails\":[";
+                for (size_t i = 0; i < all_trails.size(); ++i) {
+                    const auto& t = all_trails[i];
+                    if (i > 0) js << ",";
+                    js << "{\"ext\":" << t.sci_ext
+                       << ",\"conf\":" << (t.confirmed ? 1 : 0)
+                       << ",\"rflg\":" << t.reject_flags
+                       << ",\"snr\":" << t.snr
+                       << ",\"mf_snr\":" << t.mf_snr
+                       << ",\"psnr\":" << t.profile_snr
+                       << ",\"amp\":" << t.gauss_amp
+                       << ",\"sig\":" << t.gauss_sigma_px
+                       << ",\"fwhm\":" << t.fwhm_px
+                       << ",\"w6s\":" << t.width_px
+                       << ",\"rms\":" << t.fit_rms
+                       << ",\"th\":" << t.theta_deg
+                       << ",\"rho\":" << t.rho_px
+                       << ",\"pers\":" << t.persistence
+                       << ",\"srat\":" << t.seg_ratio
+                       << ",\"scv\":" << t.seg_cv
+                       << ",\"sslope\":" << t.seg_slope
+                       << ",\"ppks\":" << t.parallel_peaks
+                       << ",\"rlen\":" << t.ray_length
+                       << ",\"lpx\":" << t.len_full_px
+                       << ",\"bdq\":" << t.bad_dq_frac
+                       << ",\"x0\":" << t.x0_full << ",\"y0\":" << t.y0_full
+                       << ",\"x1\":" << t.x1_full << ",\"y1\":" << t.y1_full << "}";
+                }
+                js << "]}\n";
+            }
+            out << js.str();
+            out.flush();
+        }
+
+        if (n_done % 25 == 0 || n_done == total) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            double rate = (sec > 0.0) ? (static_cast<double>(n_done) / sec) : 0.0;
+            double mbs  = (sec > 0.0) ? (static_cast<double>(total_stream_bytes) / 1e6 / sec) : 0.0;
+            double eta  = (rate > 0.0) ? (static_cast<double>(total - n_done) / rate) : 0.0;
+            double pct_tr = (n_ok > 0) ? (100.0 * n_with_trail / n_ok) : 0.0;
+            std::printf("[batch] %4zu/%zu | ok=%zu fail=%zu | %.2f exp/s | %.1f MB/s | avg_gpu=%.1f ms | trails=%zu/%zu (%.1f%%) | ETA %.0fs\n",
+                        n_done, total, n_ok, n_fail, rate, mbs,
+                        (n_ok > 0 ? total_gpu_ms / n_ok : 0.0),
+                        n_with_trail, n_ok, pct_tr, eta);
+            std::fflush(stdout);
+        }
+    }
+
+    for (auto& th : producers) th.join();
+    double tot_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    std::printf("\n[batch DONE] %zu ok, %zu fail | %.2f GB streamed (0.00 GB disk) in %.1fs (%.1f MB/s, %.2f exp/s) | %zu/%zu exposures w/ confirmed trails (%zu total trails)\n",
+                n_ok, n_fail, total_stream_bytes / 1e9, tot_sec,
+                (tot_sec > 0 ? total_stream_bytes / 1e6 / tot_sec : 0.0),
+                (tot_sec > 0 ? n_done / tot_sec : 0.0),
+                n_with_trail, n_ok, n_total_trails);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     // NASA's official findsat_mrt Hubble ACS/WFC satellite-trail example: j97006j5q_flc.fits
     std::string s3_url = "https://stpubdata.s3.amazonaws.com/hst/public/j970/j97006j5q/j97006j5q_flc.fits";
@@ -31,6 +298,10 @@ int main(int argc, char** argv) {
     float dtheta = 0.5f;
     bool bench_all_bins = false;
     std::string out_dir = "results";
+    std::string manifest_path;
+    std::string out_jsonl = "results/batch_results.jsonl";
+    bool resume = false;
+    int workers = 4;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--url") == 0 && i + 1 < argc) s3_url = argv[++i];
@@ -39,6 +310,14 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--dtheta") == 0 && i + 1 < argc) dtheta = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--bench-all") == 0) bench_all_bins = true;
         else if (std::strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) out_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) manifest_path = argv[++i];
+        else if (std::strcmp(argv[i], "--out-jsonl") == 0 && i + 1 < argc) out_jsonl = argv[++i];
+        else if (std::strcmp(argv[i], "--resume") == 0) resume = true;
+        else if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) workers = std::max(1, std::atoi(argv[++i]));
+    }
+
+    if (!manifest_path.empty()) {
+        return run_manifest_batch(manifest_path, out_jsonl, resume, workers, sci_ext, binsize, dtheta);
     }
 
     std::printf("===========================================================================\n");

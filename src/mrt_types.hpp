@@ -8,9 +8,12 @@ namespace hubblemrt {
 struct HstImageHost {
     std::string url;
     std::string dataset;
+    std::string instrument;
     std::string object_name;
     std::string filter_name;
     std::string date_obs;
+    std::string expflag;
+    bool        mtflag       = false;
     int         sci_ext      = 4; // 1 (WFC2) or 4 (WFC1) — STScI acstools example uses ext=4!
     double      exptime_s    = 0.0;
     double      ra_targ      = 0.0;
@@ -32,6 +35,8 @@ struct MrtConfig {
     float snr_thresh    = 6.0f;    // Detection SNR threshold in MRT sinogram
     float max_width_px  = 150.0f;  // Maximum Gaussian 6*sigma trail width in native pixels (75 px @ 2x2)
     uint16_t dq_ignore_mask = 4096u | 8192u | 16384u; // Exact NASA WfcWrapper default!
+    bool  run_oracle    = true;    // Run exact CPU FP64 oracle & 1T/8T CPU timing (disable in batch mode)
+    bool  copy_arrays   = true;    // Copy binned image / sinogram arrays back to host
 };
 
 struct TrailDetection {
@@ -64,6 +69,13 @@ struct TrailDetection {
     float y1_bin        = 0.0f;
     float persistence   = 0.0f; // Fraction of trail segments passing native-space continuity check
     float peak_flux     = 0.0f; // Median flux along streak on unbinned image
+    float len_full_px   = 0.0f; // Native-resolution streak length in pixels
+    float bad_dq_frac   = 0.0f; // Fraction of streak pixels flagged bad/saturated in DQ
+    float seg_ratio     = 0.0f; // Max-to-median segment flux ratio (uniformity check vs diffraction spikes)
+    float seg_cv        = 0.0f; // Robust MAD/median of segment fluxes
+    float seg_slope     = 0.0f; // End-to-end monotonic brightness ratio (first-3 vs last-3 segments)
+    int   parallel_peaks = 0;   // Distinct parallel sinogram peaks at same angle (trailed-star / drift detector)
+    int   reject_flags  = 0;    // Bitmask: 1=edge/short, 2=bleed, 4=low_snr/diffuse, 8=mt/trailed, 16=spike, 32=low_pers
 };
 
 struct MrtRunResult {
@@ -75,6 +87,10 @@ struct MrtRunResult {
     float image_mad      = 0.0f;
     float image_stddev   = 0.0f;
     float mrt_median     = 0.0f;
+    // Coherent PSF star-trailing diagnostics (moving-target / gyro-drift detector)
+    int   psf_n_stars    = 0;
+    float psf_coh_e      = 0.0f;
+    float psf_coh_theta  = 0.0f;
     // Timings
     double h2d_ms        = 0.0;
     double preproc_ms    = 0.0;
@@ -100,7 +116,8 @@ struct MrtRunResult {
 
 // Zero-disk STScI Public S3 FITS Range Streamer (streams ONLY target SCI + DQ HDUs!)
 bool stream_hst_acs_s3(const std::string& s3_url, int sci_ext, HstImageHost& out);
-bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts, std::vector<HstImageHost>& out_chips);
+bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts,
+                             std::vector<HstImageHost>& out_chips, bool quiet = false, int range_threads = 4);
 
 // Pure-CUDA Zero-Allocation Fused Modified Radon Transform + Exact CPU FP64 Oracle
 bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunResult& res);

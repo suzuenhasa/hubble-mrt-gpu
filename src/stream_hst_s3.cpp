@@ -117,7 +117,8 @@ static bool http_range(void* curl, const std::string& url, uint64_t off, uint64_
         long code = 0;
         C.easy_getinfo(curl, kInfoResponseCode, &code);
         if (res == 0 && (code == 206 || code == 200)) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(200 * (a + 1)));
+        if (res == 0 && (code == 404 || code == 403 || code == 416)) return false; // fast-fail on missing/out-of-range
+        std::this_thread::sleep_for(std::chrono::milliseconds(250 * (1 << a)));
     }
     return false;
 }
@@ -217,7 +218,8 @@ static inline int16_t read_be_i16(const uint8_t* p) {
 
 } // namespace
 
-bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts, std::vector<HstImageHost>& out_chips) {
+bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& sci_exts,
+                             std::vector<HstImageHost>& out_chips, bool quiet, int range_threads) {
     out_chips.clear();
     if (sci_exts.empty()) return false;
     double t0 = now_ms();
@@ -231,56 +233,73 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
 
     std::vector<HduInfo> hdus;
     uint64_t off = 0;
-    std::string filt1, filt2, obj_name, date_obs;
+    std::string filt1, filt2, filt_single, instrume, detector, obj_name, date_obs, expflag;
+    bool mtflag = false;
     double exptime_s = 0.0, ra_targ = 0.0, dec_targ = 0.0;
     uint64_t hdr_streamed = 0;
 
-    std::printf("[s3-hst] Peeking FITS HDU table via HTTP Range (%s, zero disk)...\n", dataset.c_str());
+    if (!quiet) std::printf("[s3-hst] Peeking FITS HDU table via HTTP Range (%s, zero disk)...\n", dataset.c_str());
     for (int h = 0; h <= max_ext; ++h) {
         std::vector<uint8_t> blk;
-        if (!http_range(curl, s3_url, off, 34560, blk) || blk.size() < 2880) {
-            std::fprintf(stderr, "[s3-hst] Failed reading HDU %d header at offset %llu\n",
-                         h, static_cast<unsigned long long>(off));
-            curl_api().easy_cleanup(curl);
-            return false;
-        }
-        hdr_streamed += blk.size();
-
         HduInfo hi;
         hi.index   = h;
         hi.hdr_off = off;
         bool found_end = false;
         int pcount = 0, gcount = 1;
-        for (size_t b = 0; b + 2880 <= blk.size() && !found_end; b += 2880) {
-            for (size_t c = 0; c < 2880; c += 80) {
-                const char* card = reinterpret_cast<const char*>(blk.data() + b + c);
-                if (std::memcmp(card, "END     ", 8) == 0) {
-                    hi.hdr_bytes = b + 2880;
-                    found_end = true;
-                    break;
-                }
-                std::string k(card, 8);
-                while (!k.empty() && k.back() == ' ') k.pop_back();
-                if (k == "BITPIX")  hi.bitpix = std::atoi(trim_fits_val(card).c_str());
-                else if (k == "NAXIS")  hi.naxis = std::atoi(trim_fits_val(card).c_str());
-                else if (k == "NAXIS1") hi.naxis1 = std::atoi(trim_fits_val(card).c_str());
-                else if (k == "NAXIS2") hi.naxis2 = std::atoi(trim_fits_val(card).c_str());
-                else if (k == "PCOUNT") pcount = std::atoi(trim_fits_val(card).c_str());
-                else if (k == "GCOUNT") gcount = std::atoi(trim_fits_val(card).c_str());
-                else if (k == "EXTNAME") hi.extname = trim_fits_val(card);
-                else if (k == "EXTVER")  hi.extver = std::atoi(trim_fits_val(card).c_str());
-                else if (h == 0 && k == "TARGNAME") obj_name = trim_fits_val(card);
-                else if (h == 0 && k == "FILTER1")  filt1 = trim_fits_val(card);
-                else if (h == 0 && k == "FILTER2")  filt2 = trim_fits_val(card);
-                else if (h == 0 && k == "DATE-OBS") date_obs = trim_fits_val(card);
-                else if (h == 0 && k == "EXPTIME")  exptime_s = std::atof(trim_fits_val(card).c_str());
-                else if (h == 0 && k == "RA_TARG")  ra_targ = std::atof(trim_fits_val(card).c_str());
-                else if (h == 0 && k == "DEC_TARG") dec_targ = std::atof(trim_fits_val(card).c_str());
-                if (is_preserved_wcs_card(k)) hi.wcs_cards.emplace_back(card, 80);
+        uint64_t scan_off = 0;
+        constexpr uint64_t kChunk = 34560; // 12 FITS blocks
+        constexpr uint64_t kMaxHdr = 288000; // 100 FITS blocks max
+
+        while (!found_end && scan_off < kMaxHdr) {
+            std::vector<uint8_t> part;
+            if (!http_range(curl, s3_url, off + scan_off, kChunk, part) || part.size() < 2880) {
+                // Gracefully support 1-chip FITS files (only HDUs 0..3 present) if chip 1 already found
+                if (h >= 4 && hdus.size() >= 4) { found_end = false; break; }
+                if (!quiet) std::fprintf(stderr, "[s3-hst] Failed reading HDU %d header at offset %llu (%s)\n",
+                                         h, static_cast<unsigned long long>(off + scan_off), dataset.c_str());
+                curl_api().easy_cleanup(curl);
+                return false;
             }
+            hdr_streamed += part.size();
+            for (size_t b = 0; b + 2880 <= part.size() && !found_end; b += 2880) {
+                for (size_t c = 0; c < 2880; c += 80) {
+                    const char* card = reinterpret_cast<const char*>(part.data() + b + c);
+                    if (std::memcmp(card, "END     ", 8) == 0) {
+                        hi.hdr_bytes = scan_off + b + 2880;
+                        found_end = true;
+                        break;
+                    }
+                    std::string k(card, 8);
+                    while (!k.empty() && k.back() == ' ') k.pop_back();
+                    if (k == "BITPIX")  hi.bitpix = std::atoi(trim_fits_val(card).c_str());
+                    else if (k == "NAXIS")  hi.naxis = std::atoi(trim_fits_val(card).c_str());
+                    else if (k == "NAXIS1") hi.naxis1 = std::atoi(trim_fits_val(card).c_str());
+                    else if (k == "NAXIS2") hi.naxis2 = std::atoi(trim_fits_val(card).c_str());
+                    else if (k == "PCOUNT") pcount = std::atoi(trim_fits_val(card).c_str());
+                    else if (k == "GCOUNT") gcount = std::atoi(trim_fits_val(card).c_str());
+                    else if (k == "EXTNAME") hi.extname = trim_fits_val(card);
+                    else if (k == "EXTVER")  hi.extver = std::atoi(trim_fits_val(card).c_str());
+                    else if (h == 0 && k == "INSTRUME") instrume = trim_fits_val(card);
+                    else if (h == 0 && k == "DETECTOR") detector = trim_fits_val(card);
+                    else if (h == 0 && k == "TARGNAME") obj_name = trim_fits_val(card);
+                    else if (h == 0 && k == "FILTER1")  filt1 = trim_fits_val(card);
+                    else if (h == 0 && k == "FILTER2")  filt2 = trim_fits_val(card);
+                    else if (h == 0 && k == "FILTER")   filt_single = trim_fits_val(card);
+                    else if (h == 0 && k == "DATE-OBS") date_obs = trim_fits_val(card);
+                    else if (h == 0 && k == "MTFLAG")   mtflag = (trim_fits_val(card) == "T");
+                    else if (h == 0 && k == "EXPFLAG")  expflag = trim_fits_val(card);
+                    else if (h == 0 && k == "EXPTIME")  exptime_s = std::atof(trim_fits_val(card).c_str());
+                    else if (h == 0 && k == "RA_TARG")  ra_targ = std::atof(trim_fits_val(card).c_str());
+                    else if (h == 0 && k == "DEC_TARG") dec_targ = std::atof(trim_fits_val(card).c_str());
+                    if (is_preserved_wcs_card(k)) hi.wcs_cards.emplace_back(card, 80);
+                }
+            }
+            scan_off += part.size();
         }
         if (!found_end) {
-            std::fprintf(stderr, "[s3-hst] HDU %d header > 34560 bytes\n", h);
+            if (h >= 4 && hdus.size() >= 4) break; // 1-chip FITS file ended cleanly after HDU 3
+            if (!quiet) std::fprintf(stderr, "[s3-hst] HDU %d header > %llu bytes (%s)\n",
+                                     h, static_cast<unsigned long long>(kMaxHdr), dataset.c_str());
             curl_api().easy_cleanup(curl);
             return false;
         }
@@ -297,26 +316,34 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
     curl_api().easy_cleanup(curl);
 
     std::string filter_name;
-    if (filt1.find("CLEAR") != std::string::npos) filter_name = filt2;
+    if (!filt_single.empty()) filter_name = filt_single;
+    else if (filt1.find("CLEAR") != std::string::npos) filter_name = filt2;
     else if (filt2.find("CLEAR") != std::string::npos) filter_name = filt1;
-    else filter_name = filt1 + "+" + filt2;
+    else filter_name = filt1 + (filt2.empty() ? "" : "+" + filt2);
+    std::string inst_full = instrume + (detector.empty() ? "" : "/" + detector);
 
     for (size_t ci = 0; ci < sci_exts.size(); ++ci) {
         int sci_ext = sci_exts[ci];
         int dq_ext  = sci_ext + 2;
-        if (dq_ext >= static_cast<int>(hdus.size())) return false;
+        if (dq_ext >= static_cast<int>(hdus.size())) {
+            if (!out_chips.empty()) continue; // 1-chip exposure already loaded
+            return false;
+        }
         const HduInfo& h_sci = hdus[sci_ext];
         const HduInfo& h_dq  = hdus[dq_ext];
         if (h_sci.bitpix != -32 || h_dq.bitpix != 16 || h_sci.naxis1 <= 0 || h_sci.naxis2 <= 0) {
-            std::fprintf(stderr, "[s3-hst] Unexpected SCI/DQ format for ext=%d\n", sci_ext);
+            if (!quiet) std::fprintf(stderr, "[s3-hst] Unexpected SCI/DQ format for ext=%d (%s)\n", sci_ext, dataset.c_str());
             return false;
         }
         HstImageHost out;
         out.url              = s3_url;
         out.dataset          = dataset;
+        out.instrument       = inst_full;
         out.object_name      = obj_name;
         out.filter_name      = filter_name;
         out.date_obs         = date_obs;
+        out.expflag          = expflag;
+        out.mtflag           = mtflag;
         out.sci_ext          = sci_ext;
         out.exptime_s        = exptime_s;
         out.ra_targ          = ra_targ;
@@ -327,14 +354,16 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
         out.wcs_cards        = h_sci.wcs_cards;
         out.bytes_streamed   = (ci == 0) ? hdr_streamed : 0ULL;
 
-        std::printf("[s3-hst] Target='%s' Filter=%s Date=%s Exp=%.1fs | Streaming HDU %d SCI (%.2f MB) + HDU %d DQ (%.2f MB) + %zu WCS/SIP cards...\n",
-                    out.object_name.c_str(), out.filter_name.c_str(), out.date_obs.c_str(), out.exptime_s,
-                    sci_ext, h_sci.data_bytes / 1e6, dq_ext, h_dq.data_bytes / 1e6, out.wcs_cards.size());
-        std::fflush(stdout);
+        if (!quiet) {
+            std::printf("[s3-hst] Target='%s' Filter=%s Date=%s Exp=%.1fs | Streaming HDU %d SCI (%.2f MB) + HDU %d DQ (%.2f MB) + %zu WCS/SIP cards...\n",
+                        out.object_name.c_str(), out.filter_name.c_str(), out.date_obs.c_str(), out.exptime_s,
+                        sci_ext, h_sci.data_bytes / 1e6, dq_ext, h_dq.data_bytes / 1e6, out.wcs_cards.size());
+            std::fflush(stdout);
+        }
 
         std::vector<uint8_t> raw_sci, raw_dq;
-        if (!http_range_parallel(s3_url, h_sci.data_off, h_sci.data_bytes, raw_sci, 4)) return false;
-        if (!http_range_parallel(s3_url, h_dq.data_off,  h_dq.data_bytes,  raw_dq,  4)) return false;
+        if (!http_range_parallel(s3_url, h_sci.data_off, h_sci.data_bytes, raw_sci, range_threads)) return false;
+        if (!http_range_parallel(s3_url, h_dq.data_off,  h_dq.data_bytes,  raw_dq,  range_threads)) return false;
         out.bytes_streamed += raw_sci.size() + raw_dq.size();
 
         const size_t npix = static_cast<size_t>(out.width) * static_cast<size_t>(out.height);
@@ -350,8 +379,10 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
 
     uint64_t tot_b = 0;
     for (const auto& c : out_chips) tot_b += c.bytes_streamed;
-    std::printf("[s3-hst] Streamed %zu chip(s) (%.2f MB total, 0.00 GB disk) in %.2f s\n",
-                out_chips.size(), tot_b / 1e6, (now_ms() - t0) / 1000.0);
+    if (!quiet) {
+        std::printf("[s3-hst] Streamed %zu chip(s) (%.2f MB total, 0.00 GB disk) in %.2f s\n",
+                    out_chips.size(), tot_b / 1e6, (now_ms() - t0) / 1000.0);
+    }
     return true;
 }
 
