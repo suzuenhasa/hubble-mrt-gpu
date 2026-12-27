@@ -152,8 +152,14 @@ def main():
         "exact_b2":    (14, -30),
         "acstools_b4": (-165, 16),
     }
+    # These fields are also present in the published e32f9f4 benchmark.
+    elapsed = {
+        m: (float(np.mean([r["methods"][m]["wall_ms"] for r in cases]))
+            if m == "acstools_b4" else summ["persistent_wall_details"][m]["w1_mean_ms"])
+        for m in order
+    }
     for m in order:
-        t_wall = ms[m].get("persistent_wall_ms", ms[m]["median_wall_ms"])
+        t_wall = elapsed[m]
         t_gpu  = ms[m]["median_compute_ms"]
         rec    = 100.0 * ms[m]["overall_recall"]
         leg_lbl = (
@@ -164,7 +170,7 @@ def main():
         axD.scatter([t_wall], [rec], s=260, color=colors[m], marker=markers[m], edgecolors="#FFFFFF", linewidths=1.5, zorder=6,
                     label=leg_lbl)
         tag = (
-            f"acstools_b4\n({t_wall:.0f} ms wall\n{rec:.1f}%, {ms[m]['all_fp_total']} unmatched / 3 distinct)"
+            f"acstools_b4\n({t_wall:.0f} ms wall\n{rec:.1f}%, {ms[m]['all_fp_total']} unmatched)"
             if m == "acstools_b4"
             else f"{m}\n({t_wall:.0f} ms wall / {t_gpu:.1f} ms GPU\n{rec:.1f}%, {ms[m]['all_fp_total']} unmatched)"
         )
@@ -174,11 +180,11 @@ def main():
                      arrowprops=dict(arrowstyle="-", color=colors[m], lw=0.8, alpha=0.7),
                      bbox=dict(boxstyle="round,pad=0.25", facecolor="#0B0F17", edgecolor=colors[m], lw=0.9))
     axD.set_xscale("log")
-    axD.set_xlim(25.0, max(ms[m].get("persistent_wall_ms", ms[m]["median_wall_ms"]) for m in order) * 2.5)
+    axD.set_xlim(25.0, max(elapsed.values()) * 2.5)
     axD.set_ylim(0, 112)
-    axD.set_xlabel("Persistent-Process End-to-End Wall Time per 4096×2048 Chip (ms, Log Scale)")
+    axD.set_xlabel("Mean elapsed time per chip (ms, log scale)")
     axD.set_ylabel("Overall Synthetic Trail Recovery Rate (%)")
-    axD.set_title("D. Speed vs. Sensitivity Frontier (Equivalent Persistent-Process Wall Time)", fontsize=10.6, fontweight="bold", pad=8)
+    axD.set_title("D. Recovery vs. time (GPU batch / chips, mean acstools call)", fontsize=10.6, fontweight="bold", pad=8)
     axD.grid(True, which="both", alpha=0.25, linestyle="--")
     axD.legend(loc="lower left", fontsize=7.7, framealpha=0.92, facecolor="#0F172A", edgecolor="#334155")
 

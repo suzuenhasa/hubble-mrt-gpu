@@ -15,12 +15,20 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
 using namespace hubblemrt;
+
+static constexpr const char* kDetectorVersion = "v6.2.1";
+
+static bool file_is_nonempty(const std::string& path) {
+    struct stat st{};
+    return (::stat(path.c_str(), &st) == 0 && st.st_size > 0);
+}
 
 static bool is_complete_json_object(const std::string& line) {
     size_t a = line.find_first_not_of(" \t\r\n");
@@ -220,7 +228,12 @@ static int run_manifest_batch(
                 last_good_pos = cur_pos;
                 if (line.find("\"_meta\":true") != std::string::npos) {
                     has_existing_meta = true;
-                    std::string m_bs, m_dt, m_ex, m_se;
+                    std::string m_ver, m_bs, m_dt, m_ex, m_se;
+                    if (!extract_json_str(line, "version", m_ver) || m_ver != kDetectorVersion) {
+                        std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint version=%s != %s\n",
+                                     m_ver.empty() ? "<missing>" : m_ver.c_str(), kDetectorVersion);
+                        return 1;
+                    }
                     if (extract_json_token(line, "binsize", m_bs) && std::atoi(m_bs.c_str()) != binsize) {
                         std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint binsize=%s != requested %d\n",
                                      m_bs.c_str(), binsize);
@@ -245,8 +258,14 @@ static int run_manifest_batch(
                 }
                 std::string oid, st;
                 if (extract_json_str(line, "obs_id", oid) && extract_json_str(line, "status", st)) {
-                    if (st == "ok") done_ids.insert(oid);
-                    else ++n_prev_failed; // failed rows will be cleanly retried!
+                    if (st == "ok") {
+                        bool mask_ok = write_masks_dir.empty() ||
+                                       file_is_nonempty(write_masks_dir + "/" + oid + "_mask.fits");
+                        if (mask_ok) done_ids.insert(oid);
+                        else ++n_prev_failed; // mask requested but missing: re-run cleanly!
+                    } else {
+                        ++n_prev_failed; // failed rows will be cleanly retried!
+                    }
                 }
             }
             prev.close();
@@ -312,7 +331,7 @@ static int run_manifest_batch(
         return 1;
     }
     if (!resume || !has_existing_meta) {
-        out << "{\"_meta\":true,\"version\":\"v6.2\",\"binsize\":" << binsize
+        out << "{\"_meta\":true,\"version\":\"" << kDetectorVersion << "\",\"binsize\":" << binsize
             << ",\"dtheta\":" << std::fixed << std::setprecision(3) << dtheta
             << ",\"exact_mrt\":" << (exact_mrt ? "true" : "false")
             << ",\"sci_ext\":" << sci_ext << "}\n";
@@ -478,7 +497,7 @@ static int run_manifest_batch(
                    << ",\"io_ms\":" << pe.io_ms
                    << ",\"gpu_ms\":" << exp_gpu_ms
                    << ",\"mask_ms\":" << exp_mask_ms
-                   << ",\"exp_wall_ms\":" << (pe.io_ms + exp_gpu_ms + exp_mask_ms)
+                   << ",\"stage_sum_ms\":" << (pe.io_ms + exp_gpu_ms + exp_mask_ms)
                    << ",\"bg_med\":" << (bg_meds.empty() ? 0.0f : bg_meds[0])
                    << ",\"img_std\":" << (img_stds.empty() ? 0.0f : img_stds[0])
                    << ",\"mtflag\":" << (c0.mtflag ? 1 : 0)

@@ -18,6 +18,7 @@ Measures:
 """
 
 import argparse
+import filecmp
 import json
 import math
 import os
@@ -341,6 +342,31 @@ def build_test_cases(scene_sigma, off_grid=False):
     return cases
 
 
+def check_batch_outputs(tmpd, method, records, mask_dir, expected):
+    """Check every timed result against the CLI used to score the same case."""
+    seen = set()
+    with open(records, encoding="utf-8") as fh:
+        for line in fh:
+            rec = json.loads(line)
+            if rec.get("_meta"):
+                continue
+            cid = rec["obs_id"]
+            if cid not in expected or cid in seen:
+                raise ValueError(f"{method}: unexpected or duplicate batch ID {cid}")
+            seen.add(cid)
+            if rec.get("status") != "ok" or rec.get("n_chips") != 1:
+                raise ValueError(f"{method}: failed or incomplete case {cid}")
+            if rec.get("n_confirmed") != expected[cid]["methods"][method]["n_det"]:
+                raise ValueError(f"{method}: wrong detection count for {cid}")
+            # Both paths use write_trail_mask_fits, including identical headers.
+            ref = Path(tmpd) / f"{cid}_{method}" / "hubble_trail_mask.fits"
+            got = Path(mask_dir) / f"{cid}_mask.fits"
+            if not ref.stat().st_size or not filecmp.cmp(ref, got, shallow=False):
+                raise ValueError(f"{method}: CLI and batch FITS differ for {cid}")
+    if seen != set(expected):
+        raise ValueError(f"{method}: missing cases {sorted(set(expected) - seen)}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", default="./hubble-mrt-gpu", help="Path to hubble-mrt-gpu binary")
@@ -425,8 +451,9 @@ def main():
                 mdir = os.path.join(tmpd, f"{case['case_id']}_{m}")
                 if m == "acstools_b4" and case["case_id"] in reuse_acstools:
                     prev_truths, prev_m = reuse_acstools[case["case_id"]]
-                    assert prev_truths == truths, f"Truth mismatch when reusing acstools for {case['case_id']}!"
-                    row["methods"][m] = dict(prev_m)
+                    if prev_truths != truths:
+                        raise ValueError(f"Truth mismatch when reusing acstools for {case['case_id']}!")
+                    row["methods"][m] = dict(prev_m, reused=True)
                     continue
                 if m == "brady_b2":
                     dets, pmask, w_ms, g_ms, rho_res = run_gpu_detector(args.binary, work_fits, mdir, exact_mrt=False, binsize=2)
@@ -476,7 +503,8 @@ def main():
         print(f"\n=== 2b. Identical-Workload Persistent-Process Benchmark (all {len(cases)} injected FITS + native FITS masks) ===")
         by_cid = {r["case_id"]: r for r in results_by_case}
         for m_key, ex_flag in (("brady_b2", False), ("exact_b2", True)):
-            # Sequential --workers 1 (per-case median & mean wall time including disk read + GPU + native mask write)
+            # Even one reader prefetches while the main thread processes chips.
+            # Only elapsed subprocess time measures batch throughput.
             m_dir1 = os.path.join(tmpd, f"masks_w1_{m_key}")
             os.makedirs(m_dir1, exist_ok=True)
             j_out1 = os.path.join(tmpd, f"pers_w1_{m_key}.jsonl")
@@ -488,17 +516,22 @@ def main():
             subprocess.run(cmd1, check=True, capture_output=True)
             tot_w1_ms = (time.perf_counter() - t0) * 1000.0
             per_case_w1 = []
-            for line in open(j_out1):
+            for line in Path(j_out1).read_text(encoding="utf-8").splitlines():
                 rec = json.loads(line)
                 if rec.get("_meta"):
                     continue
-                ew = float(rec["exp_wall_ms"])
+                if rec.get("status") != "ok":
+                    raise RuntimeError(f"{m_key}: {rec['obs_id']} returned {rec.get('status')}")
+                # exp_wall_ms in e32f9f4 is a sum of overlapping component timers.
+                ew = float(rec["io_ms"]) + float(rec["gpu_ms"]) + float(rec["mask_ms"])
                 per_case_w1.append(ew)
                 if rec["obs_id"] in by_cid:
-                    by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_wall_ms"] = round(ew, 2)
+                    by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_stage_sum_ms"] = round(ew, 2)
+                    by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_gpu_ms"] = round(float(rec["gpu_ms"]), 2)
                     by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_io_ms"] = round(float(rec["io_ms"]), 2)
                     by_cid[rec["obs_id"]]["methods"][m_key]["persistent_w1_mask_ms"] = round(float(rec["mask_ms"]), 2)
-            assert len(per_case_w1) == len(cases)
+            if len(per_case_w1) != len(cases) or len(by_cid) != len(cases):
+                raise ValueError("Case count or unique ID mismatch")
             # Pipelined --workers 4 (overlapping FITS disk reads with GPU + native mask write)
             m_dir4 = os.path.join(tmpd, f"masks_w4_{m_key}")
             os.makedirs(m_dir4, exist_ok=True)
@@ -514,16 +547,36 @@ def main():
             med_w1 = round(float(np.median(per_case_w1)), 2)
             mean_w1 = round(tot_w1_ms / len(cases), 2)
             mean_w4 = round(tot_w4_ms / len(cases), 2)
-            persistent_wall_ms[m_key] = med_w1
+            persistent_wall_ms[m_key] = mean_w1
             persistent_wall_details[m_key] = {
                 "n_cases": len(cases),
                 "writes_native_masks": True,
-                "w1_median_ms": med_w1,
+                "w1_stage_sum_median_ms": med_w1,
+                "w1_elapsed_ms": round(tot_w1_ms, 3),
+                "w4_elapsed_ms": round(tot_w4_ms, 3),
                 "w1_mean_ms": mean_w1,
                 "w4_batch_mean_ms": mean_w4,
             }
             print(f"  {m_key:10s} (37 identical injected FITS + 37 native 4096x2048 FITS masks): "
-                  f"w1_median={med_w1:.1f} ms | w1_mean={mean_w1:.1f} ms | w4_pipelined_mean={mean_w4:.1f} ms")
+                  f"w1_stage_sum_median={med_w1:.1f} ms | w1_elapsed_per_chip={mean_w1:.1f} ms | "
+                  f"w4_elapsed_per_chip={mean_w4:.1f} ms")
+
+        # Validate after all four measurements so comparison reads are never timed.
+        for method in persistent_wall_details:
+            for workers in (1, 4):
+                records = Path(tmpd) / f"pers_w{workers}_{method}.jsonl"
+                masks = Path(tmpd) / f"masks_w{workers}_{method}"
+                check_batch_outputs(tmpd, method, records, masks, by_cid)
+            persistent_wall_details[method]["verified_against_cli"] = True
+
+    if "acstools_b4" in methods:
+        cpu_rows = [r["methods"]["acstools_b4"] for r in results_by_case]
+        cpu_total = sum(r["wall_ms"] for r in cpu_rows)
+        reused = sum(bool(r.get("reused")) for r in cpu_rows)
+        persistent_wall_ms["acstools_b4"] = round(cpu_total / len(cpu_rows), 2)
+        print(f"  acstools calls total {cpu_total:.2f} ms, {reused} reused timings")
+        for method, d in persistent_wall_details.items():
+            print(f"  {method}: {cpu_total / d['w1_elapsed_ms']:.2f}x vs summed acstools calls")
 
     # 3. Aggregate Summary Tables
     summary = {
@@ -531,6 +584,8 @@ def main():
         "scene_sigma_nat": scene_sigma,
         "persistent_wall_ms": persistent_wall_ms,
         "persistent_wall_details": persistent_wall_details,
+        "timing_basis": "GPU W1 subprocess elapsed per chip vs mean acstools call time",
+        "acstools_reused_cases": reused if "acstools_b4" in methods else 0,
         "methods": {},
     }
     print("\n" + "=" * 92)
@@ -592,7 +647,7 @@ def main():
             "max_rho_consistency_nat_px": round(max_rho_cons, 5),
             "median_compute_ms": round(med_comp, 2),
             "median_wall_ms": round(med_wall, 2),
-            "persistent_wall_ms": persistent_wall_ms.get(m, round(med_wall, 2)),
+            "persistent_wall_ms": persistent_wall_ms[m],
             "recall_by_amp_tier": by_amp,
             "recall_by_scene": by_scene,
         }

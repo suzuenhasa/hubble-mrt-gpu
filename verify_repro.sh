@@ -104,10 +104,10 @@ with tempfile.TemporaryDirectory() as td:
     assert rc.returncode != 0, "Expected non-zero exit code for unwritable batch destination!"
     print("  [PASS] 6-row unwritable batch destination exited non-zero immediately (no deadlock!)")
 
-    # 5d. Truncated tail + config-mismatch resume test
+    # 5d. Truncated tail + config/version/mask-output resume tests
     ckpt = os.path.join(td, "ckpt.jsonl")
     with open(ckpt, "w") as f:
-        f.write('{"_meta":true,"version":"v6.1","binsize":2,"dtheta":0.500,"exact_mrt":false,"sci_ext":0}\n')
+        f.write('{"_meta":true,"version":"v6.2.1","binsize":2,"dtheta":0.500,"exact_mrt":false,"sci_ext":0}\n')
         f.write('{"obs_id":"mock0","status":"ok"}\n')
         f.write('{"obs_id":"mock1","status":"stream_fail"}\n')
         f.write('{"obs_id":"mock2","status":"trunc')  # deliberately truncated!
@@ -122,7 +122,32 @@ with tempfile.TemporaryDirectory() as td:
         timeout=10, capture_output=True, text=True
     )
     assert rc3.returncode != 0, "Expected config-mismatch failure on --resume with wrong dtheta!"
-    print("  [PASS] Resume config-mismatch guard rejected both binsize and dtheta mismatches")
+    # Requesting mismatched detector version against checkpoint MUST fail!
+    ckpt_old = os.path.join(td, "ckpt_old.jsonl")
+    with open(ckpt_old, "w") as f:
+        f.write('{"_meta":true,"version":"v6.2","binsize":2,"dtheta":0.500,"exact_mrt":false,"sci_ext":0}\n')
+        f.write('{"obs_id":"mock0","status":"ok"}\n')
+    rc4 = subprocess.run(
+        ["./hubble-mrt-gpu", "--manifest", mf, "--out-jsonl", ckpt_old, "--resume", "--binsize", "2"],
+        timeout=10, capture_output=True, text=True
+    )
+    assert rc4.returncode != 0, "Expected version-mismatch failure on --resume with old v6.2 checkpoint!"
+    # Resuming a catalog-only ok checkpoint WITH --write-masks-dir must NOT skip observations lacking masks!
+    mf1 = os.path.join(td, "mock1.tsv")
+    with open(mf1, "w") as f:
+        f.write("mock0\tACS/WFC\t/nonexistent/path_0.fits\n")
+    ckpt1 = os.path.join(td, "ckpt1.jsonl")
+    with open(ckpt1, "w") as f:
+        f.write('{"_meta":true,"version":"v6.2.1","binsize":2,"dtheta":0.500,"exact_mrt":false,"sci_ext":0}\n')
+        f.write('{"obs_id":"mock0","status":"ok"}\n')
+    empty_masks = os.path.join(td, "empty_masks")
+    os.makedirs(empty_masks, exist_ok=True)
+    rc5 = subprocess.run(
+        ["./hubble-mrt-gpu", "--manifest", mf1, "--out-jsonl", ckpt1, "--resume", "--binsize", "2", "--write-masks-dir", empty_masks],
+        timeout=10, capture_output=True, text=True
+    )
+    assert "Queued: 1 exposures" in rc5.stdout, f"Expected mock0 to be re-queued when mask is missing! stdout={rc5.stdout}"
+    print("  [PASS] Resume guard rejected binsize/dtheta/version mismatches & re-queued missing --write-masks-dir outputs")
 
 # 5e. Dominant-axis sampling duplicate-coordinate check (including diagonal power-of-2 ties-to-even!)
 import numpy as np
