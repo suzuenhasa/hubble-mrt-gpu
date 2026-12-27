@@ -19,6 +19,14 @@ CUDA C++17 satellite-trail detector for Hubble Space Telescope `ACS/WFC` and `WF
 - `results/hubble_mrt_results.json` and `results/hubble_mrt_benchmark_4k.png` — timing summary and 4K diagnostic plate.
 - Batch mode (`--manifest`): resumable per-exposure JSONL (`--out-jsonl`, `--resume`) convertible to cross-checked Astropy ECSV 1.0 via `scripts/cross_check_visits.py`.
 
+## Post-Kruk 5-Year Archive Survey (`2021-10-03 → 2026-11-25`)
+
+Using `v6` Brady FRT (`binsize=2`) streamed directly from STScI's public S3 archive (`0.00 GB` disk, `3.65 TB` streamed, `3.2 hours` on a single NVIDIA T4), we scanned all **36,331** public post-Kruk full-frame `ACS/WFC` (`13,100` ok) and `WFC3/UVIS` (`23,216` ok) exposures covering `6,042` observing hours. After 4-stage cross-checking (`scripts/cross_check_visits.py`, rejecting `161` static artifacts, `101` sub-diffraction grazing cosmic rays, `52` wide-trail chord splits, and `3` unflagged mid-exposure 1-gyro slews), the verified catalog contains **`1,722` chip-level trails (`1,202` unique satellite transits)** across **`1,117` exposures (`3.08%`)**. Both cameras independently measure a **`+67–79%`** exposure-time-normalized surge from late 2021 to 2025, with `ACS/WFC` reaching **`6.57%` per standard 11-min exposure (`9.78%` per 1,000 s)** in 2026 and zero-intercept Poisson linearity bounding the false-positive floor below `0.2%`.
+
+![Post-Kruk HST Survey](results/postkruk_hst_survey_4k.png)
+
+Full breakdown, Kruk et al. (2023) / ACS ISR 2022-08 comparison tables, and Astropy ECSV 1.0 catalogs are in [`docs/POST_KRUK_SURVEY.md`](docs/POST_KRUK_SURVEY.md) and [`results/postkruk_hst_all_v6_b2.ecsv`](results/postkruk_hst_all_v6_b2.ecsv).
+
 ## Validation & Benchmarks
 
 Measured on NVIDIA GeForce RTX 2070 (`sm_75`, CUDA 11.8, 30-iteration sustained runs at locked P0 clocks) and an 8-thread CPU on the same host (`j97006j5q_flc.fits`, `MACSJ0717.5+3745-POS5`, `F814W`).
