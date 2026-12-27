@@ -134,10 +134,15 @@ static int run_manifest_batch(
                 last_good_pos = cur_pos;
                 if (line.find("\"_meta\":true") != std::string::npos) {
                     has_existing_meta = true;
-                    std::string m_bs, m_ex, m_se;
+                    std::string m_bs, m_dt, m_ex, m_se;
                     if (extract_json_token(line, "binsize", m_bs) && std::atoi(m_bs.c_str()) != binsize) {
                         std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint binsize=%s != requested %d\n",
                                      m_bs.c_str(), binsize);
+                        return 1;
+                    }
+                    if (extract_json_token(line, "dtheta", m_dt) && std::fabs(std::atof(m_dt.c_str()) - static_cast<double>(dtheta)) > 1e-3) {
+                        std::fprintf(stderr, "[batch] Resume config mismatch: checkpoint dtheta=%s != requested %.3f\n",
+                                     m_dt.c_str(), dtheta);
                         return 1;
                     }
                     if (extract_json_token(line, "exact_mrt", m_ex) && ((m_ex == "true") != exact_mrt)) {
@@ -221,7 +226,7 @@ static int run_manifest_batch(
         return 1;
     }
     if (!resume || !has_existing_meta) {
-        out << "{\"_meta\":true,\"version\":\"v6.1\",\"binsize\":" << binsize
+        out << "{\"_meta\":true,\"version\":\"v6.2\",\"binsize\":" << binsize
             << ",\"dtheta\":" << std::fixed << std::setprecision(3) << dtheta
             << ",\"exact_mrt\":" << (exact_mrt ? "true" : "false")
             << ",\"sci_ext\":" << sci_ext << "}\n";
@@ -403,6 +408,8 @@ static int run_manifest_batch(
                        << ",\"rlen\":" << t.ray_length
                        << ",\"lpx\":" << t.len_full_px
                        << ",\"bdq\":" << t.bad_dq_frac
+                       << ",\"dref\":" << (t.dense_refined ? 1 : 0)
+                       << ",\"p1_psnr\":" << t.pass1_psnr
                        << ",\"x0\":" << t.x0_full << ",\"y0\":" << t.y0_full
                        << ",\"x1\":" << t.x1_full << ",\"y1\":" << t.y1_full << "}";
                 }
@@ -743,6 +750,8 @@ int main(int argc, char** argv) {
               << ", \"confirmed\": " << (t.confirmed ? "true" : "false")
               << ", \"snr\": " << t.snr << ", \"mf_snr\": " << t.mf_snr
               << ", \"profile_snr\": " << t.profile_snr
+              << ", \"pass1_profile_snr\": " << t.pass1_psnr
+              << ", \"dense_refined\": " << (t.dense_refined ? "true" : "false")
               << ", \"gauss_amp\": " << t.gauss_amp << ", \"gauss_sigma_px\": " << t.gauss_sigma_px
               << ", \"fwhm_px\": " << t.fwhm_px << ", \"width_px\": " << t.width_px
               << ", \"fit_rms\": " << t.fit_rms

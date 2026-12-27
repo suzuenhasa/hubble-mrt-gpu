@@ -1484,20 +1484,56 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
         CUDA_CHECK(cudaMemcpy(h_meta.data(),  ws.d_tmeta,  n_cands * sizeof(gpupost::GpuTrailMeta), cudaMemcpyDeviceToHost));
 
         std::vector<gpupost::GpuSegReq> sreqs(n_cands);
-        int any_seg = 0;
+        std::vector<int> refine_idx;
+        std::vector<gpupost::GpuTrailReq> refine_reqs;
         for (int i = 0; i < n_cands; ++i) {
             cands[i].bad_dq_frac  = h_meta[i].bad_dq_frac;
             cands[i].frangi_score = h_meta[i].frangi_score;
+            TrailDetection td_orig = cands[i];
             fit_1d_gaussian_profile_host(h_profs.data() + static_cast<size_t>(i) * gpupost::kProfN,
                                          src_w, src_h, bs, cands[i], sreqs[i]);
-            any_seg |= sreqs[i].run_segs;
+            cands[i].pass1_psnr = cands[i].profile_snr;
+            // Adaptive Pass 2: refine promising borderline/faint candidates with up to 1024 distinct native samples
+            float mx = 0.5f * (cands[i].x0_full + cands[i].x1_full);
+            float my = 0.5f * (cands[i].y0_full + cands[i].y1_full);
+            bool edge_ok  = !(mx < 60.0f || mx > static_cast<float>(src_w - 60) ||
+                              my < 60.0f || my > static_cast<float>(src_h - 60) || cands[i].len_full_px < 450.0f);
+            float dv      = std::min(cands[i].theta_deg, 180.0f - cands[i].theta_deg);
+            bool bleed_ok = !(cands[i].bad_dq_frac > 0.14f || (dv <= 2.0f && cands[i].bad_dq_frac > 0.08f));
+            if (edge_ok && bleed_ok && cands[i].gauss_amp > 0.0f &&
+                cands[i].profile_snr >= 1.5f && cands[i].profile_snr < 14.0f &&
+                std::max(cands[i].snr, cands[i].mf_snr) >= 15.0f) {
+                refine_idx.push_back(i);
+                refine_reqs.push_back(treqs[i]);
+                cands[i].x0_full = td_orig.x0_full; cands[i].y0_full = td_orig.y0_full;
+                cands[i].x1_full = td_orig.x1_full; cands[i].y1_full = td_orig.y1_full;
+                cands[i].rho_px  = td_orig.rho_px;
+            }
         }
+        if (!refine_idx.empty()) {
+            int n_ref = static_cast<int>(refine_idx.size());
+            CUDA_CHECK(cudaMemcpy(ws.d_treqs, refine_reqs.data(), n_ref * sizeof(gpupost::GpuTrailReq), cudaMemcpyHostToDevice));
+            dim3 dprof_grd(gpupost::kProfN, n_ref);
+            gpupost::gpu_trail_profile_dense_kernel<<<dprof_grd, 256>>>(
+                src_w, src_h, ws.d_sci, ws.d_dq, bad_mask, res.bg_median,
+                ws.d_treqs, n_ref, ws.d_tprofs);
+            std::vector<float> h_dprofs(static_cast<size_t>(n_ref) * gpupost::kProfN);
+            CUDA_CHECK(cudaMemcpy(h_dprofs.data(), ws.d_tprofs, h_dprofs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int ri = 0; ri < n_ref; ++ri) {
+                int ci = refine_idx[ri];
+                cands[ci].dense_refined = true;
+                fit_1d_gaussian_profile_host(h_dprofs.data() + static_cast<size_t>(ri) * gpupost::kProfN,
+                                             src_w, src_h, bs, cands[ci], sreqs[ci]);
+            }
+        }
+        int any_seg = 0;
+        for (int i = 0; i < n_cands; ++i) any_seg |= sreqs[i].run_segs;
 
         std::vector<gpupost::GpuSegOut> souts(static_cast<size_t>(n_cands) * 10);
         if (any_seg) {
             CUDA_CHECK(cudaMemcpy(ws.d_sreqs, sreqs.data(), n_cands * sizeof(gpupost::GpuSegReq), cudaMemcpyHostToDevice));
             dim3 seg_grd(10, n_cands);
-            gpupost::gpu_trail_segments_kernel<<<seg_grd, 128>>>(
+            gpupost::gpu_trail_segments_kernel<<<seg_grd, 256>>>(
                 src_w, src_h, ws.d_sci, ws.d_dq, bad_mask, res.bg_median,
                 ws.d_sreqs, n_cands, ws.d_souts);
             CUDA_CHECK(cudaMemcpy(souts.data(), ws.d_souts, souts.size() * sizeof(gpupost::GpuSegOut), cudaMemcpyDeviceToHost));
@@ -1901,20 +1937,56 @@ bool run_hubble_brady_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunR
         CUDA_CHECK(cudaMemcpy(h_meta.data(),  ws.d_tmeta,  n_cands * sizeof(gpupost::GpuTrailMeta), cudaMemcpyDeviceToHost));
 
         std::vector<gpupost::GpuSegReq> sreqs(n_cands);
-        int any_seg = 0;
+        std::vector<int> refine_idx;
+        std::vector<gpupost::GpuTrailReq> refine_reqs;
         for (int i = 0; i < n_cands; ++i) {
             cands[i].bad_dq_frac  = h_meta[i].bad_dq_frac;
             cands[i].frangi_score = h_meta[i].frangi_score;
+            TrailDetection td_orig = cands[i];
             fit_1d_gaussian_profile_host(h_profs.data() + static_cast<size_t>(i) * gpupost::kProfN,
                                          src_w, src_h, bs, cands[i], sreqs[i]);
-            any_seg |= sreqs[i].run_segs;
+            cands[i].pass1_psnr = cands[i].profile_snr;
+            // Adaptive Pass 2: refine promising borderline/faint candidates with up to 1024 distinct native samples
+            float mx = 0.5f * (cands[i].x0_full + cands[i].x1_full);
+            float my = 0.5f * (cands[i].y0_full + cands[i].y1_full);
+            bool edge_ok  = !(mx < 60.0f || mx > static_cast<float>(src_w - 60) ||
+                              my < 60.0f || my > static_cast<float>(src_h - 60) || cands[i].len_full_px < 450.0f);
+            float dv      = std::min(cands[i].theta_deg, 180.0f - cands[i].theta_deg);
+            bool bleed_ok = !(cands[i].bad_dq_frac > 0.14f || (dv <= 2.0f && cands[i].bad_dq_frac > 0.08f));
+            if (edge_ok && bleed_ok && cands[i].gauss_amp > 0.0f &&
+                cands[i].profile_snr >= 1.5f && cands[i].profile_snr < 14.0f &&
+                std::max(cands[i].snr, cands[i].mf_snr) >= 15.0f) {
+                refine_idx.push_back(i);
+                refine_reqs.push_back(treqs[i]);
+                cands[i].x0_full = td_orig.x0_full; cands[i].y0_full = td_orig.y0_full;
+                cands[i].x1_full = td_orig.x1_full; cands[i].y1_full = td_orig.y1_full;
+                cands[i].rho_px  = td_orig.rho_px;
+            }
         }
+        if (!refine_idx.empty()) {
+            int n_ref = static_cast<int>(refine_idx.size());
+            CUDA_CHECK(cudaMemcpy(ws.d_treqs, refine_reqs.data(), n_ref * sizeof(gpupost::GpuTrailReq), cudaMemcpyHostToDevice));
+            dim3 dprof_grd(gpupost::kProfN, n_ref);
+            gpupost::gpu_trail_profile_dense_kernel<<<dprof_grd, 256>>>(
+                src_w, src_h, ws.d_sci, ws.d_dq, bad_mask, res.bg_median,
+                ws.d_treqs, n_ref, ws.d_tprofs);
+            std::vector<float> h_dprofs(static_cast<size_t>(n_ref) * gpupost::kProfN);
+            CUDA_CHECK(cudaMemcpy(h_dprofs.data(), ws.d_tprofs, h_dprofs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int ri = 0; ri < n_ref; ++ri) {
+                int ci = refine_idx[ri];
+                cands[ci].dense_refined = true;
+                fit_1d_gaussian_profile_host(h_dprofs.data() + static_cast<size_t>(ri) * gpupost::kProfN,
+                                             src_w, src_h, bs, cands[ci], sreqs[ci]);
+            }
+        }
+        int any_seg = 0;
+        for (int i = 0; i < n_cands; ++i) any_seg |= sreqs[i].run_segs;
 
         std::vector<gpupost::GpuSegOut> souts(static_cast<size_t>(n_cands) * 10);
         if (any_seg) {
             CUDA_CHECK(cudaMemcpy(ws.d_sreqs, sreqs.data(), n_cands * sizeof(gpupost::GpuSegReq), cudaMemcpyHostToDevice));
             dim3 seg_grd(10, n_cands);
-            gpupost::gpu_trail_segments_kernel<<<seg_grd, 128>>>(
+            gpupost::gpu_trail_segments_kernel<<<seg_grd, 256>>>(
                 src_w, src_h, ws.d_sci, ws.d_dq, bad_mask, res.bg_median,
                 ws.d_sreqs, n_cands, ws.d_souts);
             CUDA_CHECK(cudaMemcpy(souts.data(), ws.d_souts, souts.size() * sizeof(gpupost::GpuSegOut), cudaMemcpyDeviceToHost));

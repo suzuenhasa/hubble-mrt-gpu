@@ -81,6 +81,9 @@ struct TrailDetection {
     int   parallel_peaks = 0;   // Distinct parallel sinogram peaks at same angle (trailed-star / drift detector)
     float frangi_score  = 0.0f; // Mean 2D multi-scale Hessian Frangi ridgeness along the MRT trail
     int   reject_flags  = 0;    // Bitmask: 1=edge/short, 2=bleed, 4=low_snr/diffuse, 8=mt/trailed, 16=spike, 32=low_pers
+    bool  dense_refined = false;// True if adaptive high-density (up to 1024-sample) GPU profile pass ran
+    float pass1_psnr    = 0.0f; // Pass-1 (128-sample) profile SNR before dense refinement
+    int   pass1_rflg    = 0;    // Pre-refinement diagnostic flag (0=unrefined)
 };
 
 struct CurvedArcDetection {

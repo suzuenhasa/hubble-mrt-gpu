@@ -135,7 +135,8 @@ def match_detections(truths, dets, theta_tol=3.0, rho_tol_nat=40.0):
             matches.append((ti, di, dth, drho))
     n_tp = len(matches)
     n_fp = len(dets) - n_tp
-    return matches, n_tp, n_fp
+    unmatched = [dets[di] for di in range(len(dets)) if di not in used_d]
+    return matches, n_tp, n_fp, unmatched
 
 
 def run_gpu_detector(binary, fits_path, out_dir, exact_mrt=False, binsize=2):
@@ -238,9 +239,24 @@ def run_acstools_detector(fits_path, out_dir, processes=8):
     return dets, pred_mask, wall_ms
 
 
-def build_test_cases(scene_sigma):
-    """Fixed, pre-specified synthetic injection suite (locked prior to running)."""
+def build_test_cases(scene_sigma, off_grid=False):
+    """Fixed, pre-specified synthetic injection suite (locked prior to running).
+    When off_grid=True, shifts every angle away from 0.5-deg search bins (e.g. +0.23/+0.73 deg)
+    and shifts every rho to fractional subpixel native offsets so zero truths sit on a search grid!
+    """
     cases = []
+    # Deterministic sub-bin angular & subpixel radial perturbations (never on 0.5-deg or even-px grid!)
+    th_jits  = [0.23, 0.77, 0.31, 0.69, 0.19, 0.83, 0.41, 0.59, 0.27, 0.73, 0.37, 0.63]
+    rho_jits = [0.37, -0.63, 0.71, -0.29, 0.53, -0.47, 0.89, -0.17, 0.61, -0.39, 0.43, -0.81]
+    j_idx = 0
+    def perturb(th, rho):
+        nonlocal j_idx
+        if not off_grid:
+            return th, rho
+        tj = th_jits[j_idx % len(th_jits)]
+        rj = rho_jits[j_idx % len(rho_jits)]
+        j_idx += 1
+        return round((th + tj) % 180.0, 3), round(rho + rj, 3)
 
     # 1. 4 Unmodified Negative Controls (0 injected trails)
     for sc_name, obs_id, _ in SCENES:
@@ -268,6 +284,7 @@ def build_test_cases(scene_sigma):
         sig_nat = scene_sigma[sc_name]
         for ai, at in enumerate(amp_tiers):
             th, rho, fw = geom_cycle[(ai + si) % len(geom_cycle)]
+            th, rho = perturb(th, rho)
             cases.append({
                 "case_id": f"single_{sc_name}_a{at:.2f}",
                 "group": "brightness_sweep",
@@ -287,6 +304,7 @@ def build_test_cases(scene_sigma):
     ]):
         obs_id = dict((s[0], s[1]) for s in SCENES)[sc_name]
         sig_nat = scene_sigma[sc_name]
+        th, rho = perturb(th, rho)
         cases.append({
             "case_id": f"width_{sc_name}_fw{fw:.1f}",
             "group": "width_sweep",
@@ -306,6 +324,8 @@ def build_test_cases(scene_sigma):
     ]):
         obs_id = dict((s[0], s[1]) for s in SCENES)[sc_name]
         sig_nat = scene_sigma[sc_name]
+        th_p, rho1_p = perturb(th, rho1)
+        _, rho2_p = perturb(th, rho2)
         cases.append({
             "case_id": f"parallel_{label}",
             "group": "parallel_pair",
@@ -313,8 +333,8 @@ def build_test_cases(scene_sigma):
             "obs_id": obs_id,
             "amp_tier": min(a1, a2),
             "trails": [
-                {"theta_deg": th, "rho_nat": rho1, "amp_e": a1 * sig_nat, "fwhm_px": fw1},
-                {"theta_deg": th, "rho_nat": rho2, "amp_e": a2 * sig_nat, "fwhm_px": fw2},
+                {"theta_deg": th_p, "rho_nat": rho1_p, "amp_e": a1 * sig_nat, "fwhm_px": fw1},
+                {"theta_deg": th_p, "rho_nat": rho2_p, "amp_e": a2 * sig_nat, "fwhm_px": fw2},
             ],
         })
 
@@ -328,6 +348,7 @@ def main():
     ap.add_argument("--out-json", default="results/injection_recovery_benchmark.json", help="Output JSON path")
     ap.add_argument("--acstools-procs", type=int, default=8, help="CPU worker count for acstools.findsat_mrt")
     ap.add_argument("--skip-acstools", action="store_true", help="Skip acstools CPU baseline (GPU-only fast mode)")
+    ap.add_argument("--off-grid", action="store_true", help="Perturb all angles off 0.5-deg bins and rhos to subpixel values")
     args = ap.parse_args()
 
     os.makedirs(args.cache_dir, exist_ok=True)
@@ -353,8 +374,28 @@ def main():
             scene_sigma[sc_name] = max(1.0, sig_nat)
             print(f"  {sc_name:8s} ({obs_id}): sky_med={med:7.2f} e- | native_sigma_MAD={sig_nat:6.2f} e- | good_frac={good.mean()*100:.1f}%")
 
-    cases = build_test_cases(scene_sigma)
-    print(f"\n=== 2. Running Fixed {len(cases)}-Case Injection & Recovery Suite ===")
+    cases = build_test_cases(scene_sigma, off_grid=args.off_grid)
+    print(f"\n=== 2. Running Fixed {len(cases)}-Case Injection & Recovery Suite (off_grid={args.off_grid}) ===")
+
+    # Persistent-process GPU batch wall-time check on the 4 cached real scenes (20 chips in 1 process = equivalent timing boundary!)
+    persistent_wall_ms = {}
+    with tempfile.TemporaryDirectory(prefix="hubble_pers_bench_") as ptd:
+        pmf = os.path.join(ptd, "pers20.tsv")
+        with open(pmf, "w") as f:
+            for rep in range(5):
+                for sc_name, oid, _ in SCENES:
+                    f.write(f"{oid}_r{rep}\tACS/WFC\t{scene_paths[sc_name]}\n")
+        for m_key, ex_flag in (("brady_b2", False), ("exact_b2", True)):
+            cmd = [args.binary, "--manifest", pmf, "--out-jsonl", os.path.join(ptd, f"{m_key}.jsonl"),
+                   "--ext", "4", "--binsize", "2", "--workers", "4"]
+            if ex_flag:
+                cmd.append("--exact-mrt")
+            t0 = time.perf_counter()
+            subprocess.run(cmd, check=True, capture_output=True)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            persistent_wall_ms[m_key] = round(dt_ms / 20.0, 2)
+        print(f"  Persistent-process wall time (20 local FITS chips in 1 process, incl. disk I/O + GPU + JSONL): "
+              f"brady_b2={persistent_wall_ms['brady_b2']:.1f} ms/chip | exact_b2={persistent_wall_ms['exact_b2']:.1f} ms/chip")
 
     rng = np.random.default_rng(20261227)
     methods = ["brady_b2", "exact_b2"] + ([] if args.skip_acstools else ["acstools_b4"])
@@ -398,7 +439,7 @@ def main():
                     dets, pmask, w_ms = run_acstools_detector(work_fits, mdir, processes=args.acstools_procs)
                     g_ms, rho_res = w_ms, 0.0
 
-                matches, n_tp, n_fp = match_detections(truths, dets)
+                matches, n_tp, n_fp, unmatched = match_detections(truths, dets)
                 prec, rec, iou = mask_metrics(pmask, truth_mask) if truths else (1.0 if pmask.sum() == 0 else 0.0, 1.0, 1.0 if pmask.sum() == 0 else 0.0)
                 dths  = [x[2] for x in matches]
                 drhos = [x[3] for x in matches]
@@ -406,6 +447,11 @@ def main():
                     "n_det": len(dets),
                     "n_tp": n_tp,
                     "n_fp": n_fp,
+                    "unmatched_dets": [
+                        {"theta_deg": round(u["theta_deg"], 3), "rho_nat": round(u["rho_nat"], 2),
+                         "fwhm_px": round(u["fwhm_px"], 2), "snr": round(u["profile_snr"], 2)}
+                        for u in unmatched
+                    ],
                     "both_recovered": (len(truths) == 2 and n_tp == 2),
                     "mask_prec": round(prec, 4),
                     "mask_rec": round(rec, 4),
@@ -426,7 +472,7 @@ def main():
             print(f"  [{ci:2d}/{len(cases)}] {case['case_id']:30s} -> {summary_str}", flush=True)
 
     # 3. Aggregate Summary Tables
-    summary = {"scene_sigma_nat": scene_sigma, "methods": {}}
+    summary = {"off_grid": args.off_grid, "scene_sigma_nat": scene_sigma, "persistent_wall_ms": persistent_wall_ms, "methods": {}}
     print("\n" + "=" * 92)
     print("  INJECTION-AND-RECOVERY BENCHMARK SUMMARY")
     print("=" * 92)
@@ -486,6 +532,7 @@ def main():
             "max_rho_consistency_nat_px": round(max_rho_cons, 5),
             "median_compute_ms": round(med_comp, 2),
             "median_wall_ms": round(med_wall, 2),
+            "persistent_wall_ms": persistent_wall_ms.get(m, round(med_wall, 2)),
             "recall_by_amp_tier": by_amp,
             "recall_by_scene": by_scene,
         }

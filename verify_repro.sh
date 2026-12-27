@@ -111,13 +111,18 @@ with tempfile.TemporaryDirectory() as td:
         f.write('{"obs_id":"mock0","status":"ok"}\n')
         f.write('{"obs_id":"mock1","status":"stream_fail"}\n')
         f.write('{"obs_id":"mock2","status":"trunc')  # deliberately truncated!
-    # Requesting binsize=4 against a binsize=2 checkpoint MUST fail!
+    # Requesting binsize=4 or mismatched dtheta against checkpoint MUST fail!
     rc2 = subprocess.run(
         ["./hubble-mrt-gpu", "--manifest", mf, "--out-jsonl", ckpt, "--resume", "--binsize", "4"],
         timeout=10, capture_output=True, text=True
     )
     assert rc2.returncode != 0, "Expected config-mismatch failure on --resume with wrong binsize!"
-    print("  [PASS] Resume config-mismatch guard rejected binsize=4 on binsize=2 checkpoint")
+    rc3 = subprocess.run(
+        ["./hubble-mrt-gpu", "--manifest", mf, "--out-jsonl", ckpt, "--resume", "--binsize", "2", "--dtheta", "1.0"],
+        timeout=10, capture_output=True, text=True
+    )
+    assert rc3.returncode != 0, "Expected config-mismatch failure on --resume with wrong dtheta!"
+    print("  [PASS] Resume config-mismatch guard rejected both binsize and dtheta mismatches")
 PY
 
 echo "PASS: Build 0 warnings, FP64_OPS = 0, memcheck = 0, racecheck = 0, strict oracle & regressions passed!"
