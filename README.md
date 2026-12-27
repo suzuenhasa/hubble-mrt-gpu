@@ -28,6 +28,17 @@ STScI's official Hubble satellite-trail finder (`acstools.findsat_mrt`) takes **
 
 ---
 
+## External Official STScI `acstools 3.8.2` Validation (Same-Machine Head-to-Head!)
+
+Tested head-to-head against official Python `acstools 3.8.2` (`WfcWrapper(binsize=4, extension=4, processes=8)`) on both NASA's documentation dataset (`j97006j5q_flc.fits`) and STScI's official regression unit-test image (`acstools/tests/test_wfc_findsat_mrt.py` → `jc8m32j5q_flc.fits`):
+
+| HST Exposure (`ext=4`, `binsize=4`) | Official STScI `acstools 3.8.2` (8 Cores) | **Pure-CUDA `hubble-mrt-gpu` (RTX 2070)** | Same-Machine Speedup | Exact Trail Lock (`persistence = 1.0` Trails) |
+|---|---:|---:|---:|---|
+| **`j97006j5q_flc.fits`** (`F814W`) | **`14,184.5 ms`** (`14.18 s`) | **`21.99 ms` total** (`13.23 ms` MRT) | **`645×` total / `1,072×` MRT** | STScI `(48.53°, -191.45 px)` vs GPU **`(48.50°, -192.0 px)`** (`Δθ = 0.03°`, `Δρ = 0.55 px`!) |
+| **`jc8m32j5q_flc.fits`** (STScI Unit Test, `F606W`) | **`15,021.8 ms`** (`15.02 s`) | **`22.22 ms` total** (`13.22 ms` MRT) | **`676×` total / `1,136×` MRT** | Trail A: STScI `(141.35°, +313.47 px)` vs GPU **`(141.50°, +315.0 px)`** (`Δθ = 0.15°`, `Δρ = 1.53 px`)<br>Trail B: STScI `(74.72°, +14.52 px)` vs GPU **`(75.00°, +14.0 px)`** (`Δθ = 0.28°`, `Δρ = 0.52 px`) |
+
+---
+
 ## Engineering Guarantees
 
 - **100% Pure CUDA C++17 (`sm_75`)**: Zero Python, zero CuPy/PyTorch, zero rotated image buffers.
