@@ -750,7 +750,7 @@ __global__ void gpu_frangi_gauss_y_kernel(
 }
 
 __global__ void gpu_hessian_frangi_2d_kernel(
-    int W, int H, const float* __restrict__ I,
+    int W, int H, int border, const float* __restrict__ I,
     float* __restrict__ d_ridge_max, float* __restrict__ d_angle_max,
     float scale_norm, float inv_2b2, float inv_2c2, int first_scale)
 {
@@ -758,7 +758,7 @@ __global__ void gpu_hessian_frangi_2d_kernel(
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= W || y >= H) return;
     int idx = y * W + x;
-    if (x < 12 || x >= W - 12 || y < 12 || y >= H - 12) {
+    if (x < border || x >= W - border || y < border || y >= H - border) {
         if (first_scale) { d_ridge_max[idx] = 0.0f; d_angle_max[idx] = 0.0f; }
         return;
     }
@@ -798,21 +798,40 @@ __global__ void gpu_hessian_frangi_2d_kernel(
 // Marches along smooth ridge tangent (sailing straight through X intersections!) and requires
 // genuine smooth quadratic bending (bend >= 12 deg, sagitta >= 25 nat-px, RMS <= 16 nat-px, sag/rms >= 4.0)
 // -> catches curved close-pass satellite/asteroid arcs while giving ZERO straight star-cross or cluster-worm FPs!
+static bool is_bad_guiding_or_scan(const HstImageHost& img) {
+    // Reject Take-Data-Flag slew/acquisition failures (e.g. EXPFLAG='TDF-DOWN AT EXPSTART' in 1-gyro mode)
+    // and deliberate WFC3 spatial-scan exposures (SCAN_TYP='C'/'D') where stars streak across the detector!
+    if (!img.expflag.empty() && img.expflag != "NORMAL") return true;
+    if (!img.scan_typ.empty() && img.scan_typ != "N" && img.scan_typ != "NONE") return true;
+    return false;
+}
+
 static void extract_curved_frangi_arcs(
+    const HstImageHost& img, uint16_t dq_ignore_mask,
     const std::vector<float>& ridge, const std::vector<float>& ang,
     int W, int H, int bs, int sci_ext, bool mtflag, float psf_coh_e,
+    const std::vector<TrailDetection>& mrt_trails,
     std::vector<CurvedArcDetection>& out_arcs)
 {
     out_arcs.clear();
-    if (mtflag || psf_coh_e >= 0.30f) return;
+    if (mtflag || psf_coh_e >= 0.30f || is_bad_guiding_or_scan(img)) return;
+
+    // Scale-invariant physical parameters (consistent across binsize=4, 2, 1!)
+    const float bscale   = 4.0f / static_cast<float>(bs); // 1.0 @ bs=4, 2.0 @ bs=2, 4.0 @ bs=1
+    const int   border   = std::max(12, static_cast<int>(std::lround(12.0f * bscale))); // 48 native px
+    const int   s_stride = std::max(2,  static_cast<int>(std::lround(2.0f  * bscale))); // 8 native px
+    const float step_sz  = 2.0f * bscale;                                               // 8 native px/step
+    const int   snap_rad = std::max(3,  static_cast<int>(std::lround(3.0f  * bscale))); // 12 native px
+    const int   used_rad = std::max(12, static_cast<int>(std::lround(12.0f * bscale))); // 48 native px
+    const uint16_t bad_mask = static_cast<uint16_t>(~dq_ignore_mask);
 
     // Collect strong ridge seeds (>= 0.55) sorted descending by Frangi strength
     struct Seed { int x, y; float v; };
     std::vector<Seed> seeds;
     seeds.reserve(4096);
-    for (int y = 12; y < H - 12; y += 2) {
+    for (int y = border; y < H - border; y += s_stride) {
         const float* row = ridge.data() + static_cast<size_t>(y) * W;
-        for (int x = 12; x < W - 12; x += 2) {
+        for (int x = border; x < W - border; x += s_stride) {
             if (row[x] >= 0.55f) seeds.push_back({x, y, row[x]});
         }
     }
@@ -825,18 +844,18 @@ static void extract_curved_frangi_arcs(
         pts.reserve(256);
         float x = x0, y = y0, dx = dx0, dy = dy0;
         for (int step = 0; step < 600; ++step) {
-            x += 2.0f * dx;
-            y += 2.0f * dy;
+            x += step_sz * dx;
+            y += step_sz * dy;
             int ix = static_cast<int>(std::lround(x));
             int iy = static_cast<int>(std::lround(y));
-            if (ix < 12 || ix >= W - 12 || iy < 12 || iy >= H - 12) break;
-            // Perpendicular normal snap within +-3 bin-px onto exact Frangi ridge crest
+            if (ix < border || ix >= W - border || iy < border || iy >= H - border) break;
+            // Perpendicular normal snap within +-12 native px onto exact Frangi ridge crest
             float nx = -dy, ny = dx;
             float best_v = -1.0f, best_d = 0.0f;
-            for (int d = -3; d <= 3; ++d) {
+            for (int d = -snap_rad; d <= snap_rad; ++d) {
                 int sx = static_cast<int>(std::lround(x + d * nx));
                 int sy = static_cast<int>(std::lround(y + d * ny));
-                if (sx >= 12 && sx < W - 12 && sy >= 12 && sy < H - 12) {
+                if (sx >= border && sx < W - border && sy >= border && sy < H - border) {
                     float rv = ridge[static_cast<size_t>(sy) * W + sx];
                     if (rv > best_v) { best_v = rv; best_d = static_cast<float>(d); }
                 }
@@ -846,7 +865,7 @@ static void extract_curved_frangi_arcs(
             y += best_d * ny;
             ix = static_cast<int>(std::lround(x));
             iy = static_cast<int>(std::lround(y));
-            if (ix < 12 || ix >= W - 12 || iy < 12 || iy >= H - 12) break;
+            if (ix < border || ix >= W - border || iy < border || iy >= H - border) break;
             float a_loc = ang[static_cast<size_t>(iy) * W + ix];
             float ntx = std::cos(a_loc), nty = std::sin(a_loc);
             float dot = ntx * dx + nty * dy;
@@ -880,8 +899,8 @@ static void extract_curved_frangi_arcs(
         for (const auto& p : chain) {
             int ix = static_cast<int>(std::lround(p.x));
             int iy = static_cast<int>(std::lround(p.y));
-            int y0 = std::max(0, iy - 12), y1 = std::min(H - 1, iy + 12);
-            int x0 = std::max(0, ix - 12), x1 = std::min(W - 1, ix + 12);
+            int y0 = std::max(0, iy - used_rad), y1 = std::min(H - 1, iy + used_rad);
+            int x0 = std::max(0, ix - used_rad), x1 = std::min(W - 1, ix + used_rad);
             for (int yy = y0; yy <= y1; ++yy)
                 for (int xx = x0; xx <= x1; ++xx)
                     used[static_cast<size_t>(yy) * W + xx] = 1;
@@ -893,6 +912,19 @@ static void extract_curved_frangi_arcs(
         double span_bin = std::hypot(cdx, cdy);
         double span_nat = span_bin * bs;
         if (span_nat < 1000.0) continue;
+
+        // Guard 1: Reject near-vertical CCD saturation bleed columns (e.g. jfg715sfq)
+        if (std::fabs(cdx) / std::max(1.0, std::fabs(cdy)) < 0.06) {
+            int b_cnt = 0, t_cnt = 0;
+            for (size_t i = 0; i < chain.size(); i += 2) {
+                int nx0 = std::clamp(static_cast<int>(std::lround(chain[i].x * bs)), 0, img.width - 1);
+                int ny0 = std::clamp(static_cast<int>(std::lround(chain[i].y * bs)), 0, img.height - 1);
+                ++t_cnt;
+                if ((static_cast<uint16_t>(img.dq[static_cast<size_t>(ny0) * img.width + nx0]) & bad_mask) != 0) ++b_cnt;
+            }
+            if (std::fabs(cdx) / std::max(1.0, std::fabs(cdy)) < 0.04 ||
+                (t_cnt > 0 && static_cast<double>(b_cnt) / t_cnt > 0.08)) continue;
+        }
 
         double ux = cdx / span_bin, uy = cdy / span_bin;
         double vx = -uy,            vy = ux;
@@ -957,9 +989,29 @@ static void extract_curved_frangi_arcs(
         double agree   = static_cast<double>(n_agree) / static_cast<double>(chain.size());
         double mean_r  = sr / static_cast<double>(chain.size());
 
+        // Require tight smooth parabolic bowing (sag/rms >= 8.0 kills gyro/bleed/straight-drift FPs!)
+        double sag_nat = sag_bin * bs;
+        double rms_nat = rms_bin * bs;
         if (bend_deg < 12.0 || bend_deg > 120.0) continue;
-        if (sag_bin * bs < 25.0 || rms_bin * bs > 16.0 || sag_bin / std::max(0.5, rms_bin) < 4.0) continue;
+        if (sag_nat < 25.0 || rms_nat > 16.0 || sag_nat / std::max(2.0, rms_nat) < 8.0) continue;
         if (agree < 0.75 || mean_r < 0.50) continue;
+
+        // Guard 2: Skip if arc is mostly just tracking an already-confirmed straight MRT trail (e.g. jeea53g6q)
+        bool overlaps_mrt = false;
+        for (const auto& mt : mrt_trails) {
+            if (!mt.confirmed) continue;
+            double tdx = mt.x1_full - mt.x0_full, tdy = mt.y1_full - mt.y0_full;
+            double tl = std::hypot(tdx, tdy);
+            if (tl < 10.0) continue;
+            double tnx = -tdy / tl, tny = tdx / tl;
+            int n_near = 0;
+            for (size_t i = 0; i < chain.size(); i += 4) {
+                double px = chain[i].x * bs, py = chain[i].y * bs;
+                if (std::fabs((px - mt.x0_full) * tnx + (py - mt.y0_full) * tny) < 60.0) ++n_near;
+            }
+            if (n_near * 4 >= static_cast<int>(0.65 * chain.size())) { overlaps_mrt = true; break; }
+        }
+        if (overlaps_mrt) continue;
 
         // Deduplicate against already-found curved arcs on the same chip (within 150 native px midpoint)
         float mx_n = 0.5f * (chain.front().x + chain.back().x) * bs;
@@ -977,9 +1029,9 @@ static void extract_curved_frangi_arcs(
         ca.sci_ext      = sci_ext;
         ca.npix_bin     = static_cast<int>(chain.size());
         ca.span_full_px = static_cast<float>(span_nat);
-        ca.sagitta_px   = static_cast<float>(sag_bin * bs);
+        ca.sagitta_px   = static_cast<float>(sag_nat);
         ca.bend_deg     = static_cast<float>(bend_deg);
-        ca.fit_rms_px   = static_cast<float>(rms_bin * bs);
+        ca.fit_rms_px   = static_cast<float>(rms_nat);
         ca.tang_agree   = static_cast<float>(agree);
         ca.mean_frangi  = static_cast<float>(mean_r);
         ca.x0_full      = chain.front().x * bs;
@@ -1004,23 +1056,25 @@ static void compute_coherent_psf_trailing(
     const int W = img.width, H = img.height;
     const uint16_t bad_mask = static_cast<uint16_t>(~dq_ignore_mask);
     const float peak_thresh = bg_median + std::max(50.0f, 12.0f * img_std);
-    constexpr int kTile = 64;
-    constexpr int kRad  = 14; // 29x29 aperture captures both compact PSFs and 20-60px star trails
+    constexpr int kTile = 128; // 512 tiles/chip -> ~50-250 clean stars, 4x faster on 2-vCPU Colab!
+    constexpr int kRad  = 14;  // 29x29 aperture captures both compact PSFs and 20-60px star trails
 
     std::vector<std::pair<float, float>> e_vecs;
     e_vecs.reserve(256);
+    std::vector<float> sky_v;
+    sky_v.reserve(64);
 
     for (int ty = kRad + 2; ty < H - kRad - 2; ty += kTile) {
         int ty1 = std::min(H - kRad - 2, ty + kTile);
         for (int tx = kRad + 2; tx < W - kRad - 2; tx += kTile) {
             int tx1 = std::min(W - kRad - 2, tx + kTile);
-            // Find brightest clean pixel in tile
+            // Find brightest clean pixel in tile (stride 3 -> 2.2x faster peak scan)
             float best_v = peak_thresh;
             int bx = -1, by = -1;
-            for (int y = ty; y < ty1; y += 2) {
+            for (int y = ty; y < ty1; y += 3) {
                 const float* srow = img.sci.data() + static_cast<size_t>(y) * W;
                 const int16_t* drow = img.dq.data() + static_cast<size_t>(y) * W;
-                for (int x = tx; x < tx1; x += 2) {
+                for (int x = tx; x < tx1; x += 3) {
                     if ((static_cast<uint16_t>(drow[x]) & bad_mask) != 0) continue;
                     float v = srow[x];
                     if (std::isfinite(v) && v > best_v) { best_v = v; bx = x; by = y; }
@@ -1047,10 +1101,9 @@ static void compute_coherent_psf_trailing(
                         sat = true;
             if (sat) continue;
 
-            // Local sky median on border of 29x29 box
-            std::vector<float> sky_v;
-            sky_v.reserve(120);
-            for (int d = -kRad; d <= kRad; ++d) {
+            // Local sky median on border of 29x29 box (zero per-star heap allocation)
+            sky_v.clear();
+            for (int d = -kRad; d <= kRad; d += 2) {
                 for (int sgn : {-kRad, kRad}) {
                     size_t i1 = static_cast<size_t>(by + sgn) * W + (bx + d);
                     size_t i2 = static_cast<size_t>(by + d) * W + (bx + sgn);
@@ -1058,41 +1111,32 @@ static void compute_coherent_psf_trailing(
                     if ((static_cast<uint16_t>(img.dq[i2]) & bad_mask) == 0 && std::isfinite(img.sci[i2])) sky_v.push_back(img.sci[i2]);
                 }
             }
-            if (sky_v.size() < 20) continue;
+            if (sky_v.size() < 12) continue;
             std::nth_element(sky_v.begin(), sky_v.begin() + sky_v.size() / 2, sky_v.end());
             float loc_sky = sky_v[sky_v.size() / 2];
             float pix_cut = std::max(3.0f * img_std, 0.08f * (best_v - loc_sky));
 
-            // First & second intensity-weighted moments above threshold
-            double sw = 0.0, sx = 0.0, sy = 0.0;
+            // Single-pass first & second intensity-weighted moments above threshold (parallel-axis theorem)
+            double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0;
             int np = 0;
             for (int dy = -kRad; dy <= kRad; ++dy) {
+                const float* srow = img.sci.data() + static_cast<size_t>(by + dy) * W + bx;
+                const int16_t* drow = img.dq.data() + static_cast<size_t>(by + dy) * W + bx;
                 for (int dx = -kRad; dx <= kRad; ++dx) {
-                    size_t idx = static_cast<size_t>(by + dy) * W + (bx + dx);
-                    if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) != 0) continue;
-                    float wv = img.sci[idx] - loc_sky;
+                    if ((static_cast<uint16_t>(drow[dx]) & bad_mask) != 0) continue;
+                    float wv = srow[dx] - loc_sky;
                     if (std::isfinite(wv) && wv > pix_cut) {
-                        sw += wv; sx += wv * dx; sy += wv * dy; ++np;
+                        sw += wv; sx += wv * dx; sy += wv * dy;
+                        sxx += wv * dx * dx; syy += wv * dy * dy; sxy += wv * dx * dy;
+                        ++np;
                     }
                 }
             }
             if (np < 6 || sw <= 0.0) continue; // reject single-pixel cosmic rays
             double cx = sx / sw, cy = sy / sw;
-            double mxx = 0.0, myy = 0.0, mxy = 0.0;
-            for (int dy = -kRad; dy <= kRad; ++dy) {
-                for (int dx = -kRad; dx <= kRad; ++dx) {
-                    size_t idx = static_cast<size_t>(by + dy) * W + (bx + dx);
-                    if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) != 0) continue;
-                    float wv = img.sci[idx] - loc_sky;
-                    if (std::isfinite(wv) && wv > pix_cut) {
-                        double rx = dx - cx, ry = dy - cy;
-                        mxx += wv * rx * rx;
-                        myy += wv * ry * ry;
-                        mxy += wv * rx * ry;
-                    }
-                }
-            }
-            mxx /= sw; myy /= sw; mxy /= sw;
+            double mxx = sxx / sw - cx * cx;
+            double myy = syy / sw - cy * cy;
+            double mxy = sxy / sw - cx * cy;
             double tr = mxx + myy;
             if (tr < 1.8) continue; // reject sharp 1-2 px cosmic rays
             float e1 = static_cast<float>((mxx - myy) / tr);
@@ -1152,10 +1196,10 @@ static void fit_native_trail_profile(
     double nx = -uy, ny = ux;                // unit normal perpendicular to trail
 
     // 1. Sample perpendicular cross-section profile I(d) for d in [-120, +120] native px (STScI wide buffer!)
-    //    Take exact median across 160 points along the trail at each d to reject stars & CRs!
+    //    Take exact median across 128 points along the trail (full stride-1 for |d|<=80, stride-2 in far wings)
     constexpr int kHalfD = 120;
     constexpr int kProfN = 2 * kHalfD + 1;
-    constexpr int kAlong = 160;
+    constexpr int kAlong = 128;
     double prof[kProfN];
     std::vector<float> col_vals;
     col_vals.reserve(kAlong);
@@ -1163,6 +1207,10 @@ static void fit_native_trail_profile(
 
     for (int di = 0; di < kProfN; ++di) {
         int d = di - kHalfD;
+        if (std::abs(d) > 80 && (di & 1)) {
+            prof[di] = std::numeric_limits<double>::quiet_NaN();
+            continue;
+        }
         col_vals.clear();
         for (int s = 0; s < kAlong; ++s) {
             double frac = (s + 0.5) / static_cast<double>(kAlong);
@@ -1390,90 +1438,101 @@ static void fit_native_trail_profile(
 
     // 4. Native-resolution 10-segment continuity, centroid tracking & brightness-uniformity check
     //    Matches STScI streak_persistence centroid continuity + adds radial-decay spike discrimination!
+    //    Fast-path: skip expensive 10-segment scan if candidate already failed profile SNR or border/bleed checks!
     constexpr int kSegs = 10;
+    constexpr int kSegPts = 16;
     int seg_pass = 0, seg_valid = 0;
     std::vector<float> seg_fluxes;
     seg_fluxes.reserve(kSegs);
-    int inner_hw = std::max(1, static_cast<int>(std::lround(1.5 * p[3])));
-    int outer_lo = std::max(inner_hw + 5, static_cast<int>(std::lround(3.5 * p[3])));
-    int outer_hi = std::min(kHalfD, outer_lo + 16);
-    int scan_hw  = std::min(24, std::max(6, static_cast<int>(std::lround(2.5 * p[3]))));
-    float prev_c = 0.0f;
-    bool  has_prev_c = false;
-    float max_c_jump = std::max(4.5f, static_cast<float>(2.5 * p[3]));
 
-    for (int sg = 0; sg < kSegs; ++sg) {
-        std::vector<float> in_v, out_v;
-        // Also measure 1D local perpendicular profile across [-scan_hw, +scan_hw] to verify centroid continuity!
-        int prof_n = 2 * scan_hw + 1;
-        std::vector<float> sprof(prof_n, std::numeric_limits<float>::quiet_NaN());
-        std::vector<float> dtmp;
-        dtmp.reserve(24);
-        for (int d = -scan_hw; d <= scan_hw; ++d) {
-            dtmp.clear();
-            for (int k = 0; k < 24; ++k) {
-                double frac = (sg + (k + 0.5) / 24.0) / static_cast<double>(kSegs);
-                double cx = td.x0_full + frac * (td.x1_full - td.x0_full);
-                double cy = td.y0_full + frac * (td.y1_full - td.y0_full);
-                int ix = static_cast<int>(std::lround(cx + d * nx));
-                int iy = static_cast<int>(std::lround(cy + d * ny));
-                if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
-                    size_t idx = static_cast<size_t>(iy) * W + ix;
-                    if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) == 0 && std::isfinite(img.sci[idx])) {
-                        float v = img.sci[idx] - bg_median;
-                        dtmp.push_back(v);
-                        if (std::abs(d) <= inner_hw) in_v.push_back(v);
-                    }
-                }
-            }
-            if (dtmp.size() >= 4) {
-                std::nth_element(dtmp.begin(), dtmp.begin() + dtmp.size() / 2, dtmp.end());
-                sprof[d + scan_hw] = dtmp[dtmp.size() / 2];
-            }
-        }
-        for (int k = 0; k < 24; ++k) {
-            double frac = (sg + (k + 0.5) / 24.0) / static_cast<double>(kSegs);
-            double cx = td.x0_full + frac * (td.x1_full - td.x0_full);
-            double cy = td.y0_full + frac * (td.y1_full - td.y0_full);
-            for (int sgn : {-1, 1}) {
-                for (int d = outer_lo; d <= outer_hi; d += 3) {
-                    int ix = static_cast<int>(std::lround(cx + sgn * d * nx));
-                    int iy = static_cast<int>(std::lround(cy + sgn * d * ny));
+    float pre_mx = 0.5f * (td.x0_full + td.x1_full);
+    float pre_my = 0.5f * (td.y0_full + td.y1_full);
+    bool pre_edge = (pre_mx < 60.0f || pre_mx > static_cast<float>(W - 60) ||
+                     pre_my < 60.0f || pre_my > static_cast<float>(H - 60) || td.len_full_px < 450.0f);
+    float pre_dvert = std::min(td.theta_deg, 180.0f - td.theta_deg);
+    bool pre_bleed = (td.bad_dq_frac > 0.14f || (pre_dvert <= 2.0f && td.bad_dq_frac > 0.08f));
+    bool run_segs  = (!pre_edge && !pre_bleed && td.profile_snr >= 4.5f && td.gauss_amp > 0.0f);
+
+    if (run_segs) {
+        int inner_hw = std::max(1, static_cast<int>(std::lround(1.5 * p[3])));
+        int outer_lo = std::max(inner_hw + 5, static_cast<int>(std::lround(3.5 * p[3])));
+        int outer_hi = std::min(kHalfD, outer_lo + 16);
+        int scan_hw  = std::min(24, std::max(6, static_cast<int>(std::lround(2.5 * p[3]))));
+        float prev_c = 0.0f;
+        bool  has_prev_c = false;
+        float max_c_jump = std::max(4.5f, static_cast<float>(2.5 * p[3]));
+
+        std::vector<float> in_v, out_v, sprof, dtmp, odev;
+        in_v.reserve(256); out_v.reserve(256); sprof.resize(2 * scan_hw + 1); dtmp.reserve(kSegPts); odev.reserve(256);
+
+        for (int sg = 0; sg < kSegs; ++sg) {
+            in_v.clear(); out_v.clear();
+            std::fill(sprof.begin(), sprof.end(), std::numeric_limits<float>::quiet_NaN());
+            for (int d = -scan_hw; d <= scan_hw; ++d) {
+                dtmp.clear();
+                for (int k = 0; k < kSegPts; ++k) {
+                    double frac = (sg + (k + 0.5) / static_cast<double>(kSegPts)) / static_cast<double>(kSegs);
+                    double cx = td.x0_full + frac * (td.x1_full - td.x0_full);
+                    double cy = td.y0_full + frac * (td.y1_full - td.y0_full);
+                    int ix = static_cast<int>(std::lround(cx + d * nx));
+                    int iy = static_cast<int>(std::lround(cy + d * ny));
                     if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
                         size_t idx = static_cast<size_t>(iy) * W + ix;
-                        if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) == 0 && std::isfinite(img.sci[idx]))
-                            out_v.push_back(img.sci[idx] - bg_median);
+                        if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) == 0 && std::isfinite(img.sci[idx])) {
+                            float v = img.sci[idx] - bg_median;
+                            dtmp.push_back(v);
+                            if (std::abs(d) <= inner_hw) in_v.push_back(v);
+                        }
+                    }
+                }
+                if (dtmp.size() >= 4) {
+                    std::nth_element(dtmp.begin(), dtmp.begin() + dtmp.size() / 2, dtmp.end());
+                    sprof[d + scan_hw] = dtmp[dtmp.size() / 2];
+                }
+            }
+            for (int k = 0; k < kSegPts; ++k) {
+                double frac = (sg + (k + 0.5) / static_cast<double>(kSegPts)) / static_cast<double>(kSegs);
+                double cx = td.x0_full + frac * (td.x1_full - td.x0_full);
+                double cy = td.y0_full + frac * (td.y1_full - td.y0_full);
+                for (int sgn : {-1, 1}) {
+                    for (int d = outer_lo; d <= outer_hi; d += 3) {
+                        int ix = static_cast<int>(std::lround(cx + sgn * d * nx));
+                        int iy = static_cast<int>(std::lround(cy + sgn * d * ny));
+                        if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
+                            size_t idx = static_cast<size_t>(iy) * W + ix;
+                            if ((static_cast<uint16_t>(img.dq[idx]) & bad_mask) == 0 && std::isfinite(img.sci[idx]))
+                                out_v.push_back(img.sci[idx] - bg_median);
+                        }
                     }
                 }
             }
-        }
-        if (in_v.size() >= 8 && out_v.size() >= 8) {
-            ++seg_valid;
-            std::nth_element(in_v.begin(), in_v.begin() + in_v.size() / 2, in_v.end());
-            std::nth_element(out_v.begin(), out_v.begin() + out_v.size() / 2, out_v.end());
-            float in_med = in_v[in_v.size() / 2];
-            float out_med = out_v[out_v.size() / 2];
-            float df = in_med - out_med;
-            seg_fluxes.push_back(df);
+            if (in_v.size() >= 6 && out_v.size() >= 8) {
+                ++seg_valid;
+                std::nth_element(in_v.begin(), in_v.begin() + in_v.size() / 2, in_v.end());
+                std::nth_element(out_v.begin(), out_v.begin() + out_v.size() / 2, out_v.end());
+                float in_med = in_v[in_v.size() / 2];
+                float out_med = out_v[out_v.size() / 2];
+                float df = in_med - out_med;
+                seg_fluxes.push_back(df);
 
-            // Locate local segment peak centroid within [-scan_hw, +scan_hw]
-            int best_d = 0; float best_pv = -1e30f;
-            for (int d = -scan_hw; d <= scan_hw; ++d) {
-                float pv = sprof[d + scan_hw];
-                if (std::isfinite(pv) && pv > best_pv) { best_pv = pv; best_d = d; }
-            }
-            bool centroid_ok = (std::fabs(static_cast<float>(best_d)) <= max_c_jump);
-            if (has_prev_c && std::fabs(static_cast<float>(best_d) - prev_c) > max_c_jump) centroid_ok = false;
+                int best_d = 0; float best_pv = -1e30f;
+                for (int d = -scan_hw; d <= scan_hw; ++d) {
+                    float pv = sprof[d + scan_hw];
+                    if (std::isfinite(pv) && pv > best_pv) { best_pv = pv; best_d = d; }
+                }
+                bool centroid_ok = (std::fabs(static_cast<float>(best_d)) <= max_c_jump);
+                if (has_prev_c && std::fabs(static_cast<float>(best_d) - prev_c) > max_c_jump) centroid_ok = false;
 
-            std::vector<float> odev(out_v.size());
-            for (size_t i = 0; i < out_v.size(); ++i) odev[i] = std::fabs(out_v[i] - out_med);
-            std::nth_element(odev.begin(), odev.begin() + odev.size() / 2, odev.end());
-            float o_sig = std::max(1e-3f, odev[odev.size() / 2] / 0.67449f);
-            float seg_snr = df / (1.253f * o_sig / std::sqrt(static_cast<float>(in_v.size())));
-            if (seg_snr >= 2.5f && centroid_ok) {
-                ++seg_pass;
-                prev_c = static_cast<float>(best_d);
-                has_prev_c = true;
+                odev.resize(out_v.size());
+                for (size_t i = 0; i < out_v.size(); ++i) odev[i] = std::fabs(out_v[i] - out_med);
+                std::nth_element(odev.begin(), odev.begin() + odev.size() / 2, odev.end());
+                float o_sig = std::max(1e-3f, odev[odev.size() / 2] / 0.67449f);
+                float seg_snr = df / (1.253f * o_sig / std::sqrt(static_cast<float>(in_v.size())));
+                if (seg_snr >= 2.5f && centroid_ok) {
+                    ++seg_pass;
+                    prev_c = static_cast<float>(best_d);
+                    has_prev_c = true;
+                }
             }
         }
     }
@@ -1516,17 +1575,19 @@ static void fit_native_trail_profile(
     if (td.bad_dq_frac > 0.14f || (d_vert <= 2.0f && td.bad_dq_frac > 0.08f)) {
         rflg |= 2; // CCD saturation bleed / bad column
     }
-    bool sharp_faint_ok = (td.profile_snr >= 6.0f && td.fwhm_px <= 10.0f && td.persistence >= 0.85f && td.snr >= 15.0f);
+    bool sharp_faint_ok = ((td.profile_snr >= 6.0f && td.fwhm_px <= 10.0f && td.persistence >= 0.85f && td.snr >= 15.0f) ||
+                           (td.profile_snr >= 6.5f && td.fwhm_px <= 8.0f  && td.persistence >= 0.75f && td.snr >= 25.0f) ||
+                           (td.profile_snr >= 5.5f && td.fwhm_px <= 8.0f  && td.persistence >= 0.90f && td.snr >= 18.0f));
     bool standard_ok    = (td.profile_snr >= 10.0f && td.snr >= 40.0f && td.width_px <= max_width_px && td.gauss_amp > 0.0f);
     if (!(standard_ok || sharp_faint_ok)) {
         rflg |= 4; // low profile SNR / crowded diffuse stellar ridge
     }
-    // Coherent PSF star-trailing / moving-target rejection (replaces noisy sinogram parallel-peak counter!)
+    // Coherent PSF star-trailing / moving-target / TDF-DOWN slew / spatial-scan rejection!
     float d_psf_th = std::fabs(td.theta_deg - psf_coh_theta);
     if (d_psf_th > 90.0f) d_psf_th = 180.0f - d_psf_th;
     bool psf_trailed_match = (psf_n_stars >= 6 && psf_coh_e >= 0.30f && d_psf_th <= 12.0f);
-    if (img.mtflag || psf_trailed_match) {
-        rflg |= 8; // moving-target / parallel-drift / 1-gyro trailed-star exposure
+    if (img.mtflag || psf_trailed_match || is_bad_guiding_or_scan(img)) {
+        rflg |= 8; // moving-target / TDF-DOWN guiding slew / spatial-scan / trailed-star exposure
     }
     // Camera-aware telescope spider diffraction spike check (radial decay / steep slope at fixed spider axes)
     bool is_wfc3 = (img.instrument.find("WFC3") != std::string::npos);
@@ -1542,9 +1603,13 @@ static void fit_native_trail_profile(
     if (on_spike_axis && (td.seg_slope >= 2.2f || td.seg_ratio >= 2.5f || td.seg_cv >= 0.55f)) {
         rflg |= 16; // radially decaying diffraction spike on spider axis
     }
+    if (!is_wfc3 && d_vert <= 3.5f && td.seg_slope >= 10.0f && td.seg_cv >= 0.80f) {
+        rflg |= 16; // strong off-frame ACS/WFC vertical diffraction spike (up to 3.5 deg roll)
+    }
     if (td.persistence < 0.65f || (td.persistence < 0.75f && td.frangi_score < 0.50f) ||
-        (td.fwhm_px > 18.0f && td.frangi_score < 0.55f)) {
-        rflg |= 32; // discontinuous / non-persistent or diffuse non-ridge feature (kills globular cluster ridges!)
+        (td.fwhm_px > 18.0f && td.frangi_score < 0.55f) ||
+        (td.fwhm_px >= 30.0f && td.seg_cv > 0.30f)) {
+        rflg |= 32; // discontinuous, diffuse non-ridge, or wide clumpy cluster/galaxy/gyro ridge
     }
     td.reject_flags = rflg;
     td.confirmed    = (rflg == 0);
@@ -1761,7 +1826,10 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
         float asinh_scale = std::max(0.5f, 1.5f * res.image_stddev);
         gpu_build_asinh_kernel<<<grd2d, blk2d>>>(d_bin, asinh_scale, W, H, d_as);
 
-        const float f_sigmas[4] = {1.0f, 2.0f, 4.0f, 7.0f};
+        const float f_sigmas_4[4] = {1.0f, 2.0f, 4.0f, 7.0f};
+        const float f_sigmas_2[4] = {1.0f, 2.5f, 5.0f, 9.0f};
+        const float* f_sigmas = (bs <= 2) ? f_sigmas_2 : f_sigmas_4;
+        const int f_border = std::max(12, 48 / bs);
         const float inv_2b2 = 1.0f / (2.0f * 0.38f * 0.38f);
         const float inv_2c2 = 1.0f / (2.0f * 0.35f * 0.35f);
         for (int si = 0; si < 4; ++si) {
@@ -1774,7 +1842,7 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
             CUDA_CHECK(cudaMemcpy(d_fk, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice));
             gpu_frangi_gauss_x_kernel<<<grd2d, blk2d>>>(W, H, d_as, d_ftmp, d_fk, rad);
             gpu_frangi_gauss_y_kernel<<<grd2d, blk2d>>>(W, H, d_ftmp, d_fsm, d_fk, rad);
-            gpu_hessian_frangi_2d_kernel<<<grd2d, blk2d>>>(W, H, d_fsm, d_fr, d_fa, s * s, inv_2b2, inv_2c2, si == 0 ? 1 : 0);
+            gpu_hessian_frangi_2d_kernel<<<grd2d, blk2d>>>(W, H, f_border, d_fsm, d_fr, d_fa, s * s, inv_2b2, inv_2c2, si == 0 ? 1 : 0);
         }
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaGetLastError());
@@ -1831,17 +1899,15 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
     }
     std::sort(cands.begin(), cands.end(), [](const Peak& a, const Peak& b) { return a.score > b.score; });
 
-    // Compute coherent PSF star-trailing diagnostics once per chip (~1 ms)
+    // Compute coherent PSF star-trailing diagnostics once per chip (<0.5 ms)
     compute_coherent_psf_trailing(img, cfg.dq_ignore_mask, res.bg_median,
                                   res.image_stddev / std::max(1.0f, static_cast<float>(bs)),
                                   res.psf_n_stars, res.psf_coh_e, res.psf_coh_theta);
 
-    // Extract strictly curved close-pass satellite/asteroid arcs from 2D Frangi map (zero star-cross FPs!)
-    extract_curved_frangi_arcs(h_frangi, h_frangi_ang, W, H, bs, img.sci_ext,
-                               img.mtflag, res.psf_coh_e, res.curved_arcs);
-
     int tid_num = 0;
     const float rho0 = static_cast<float>(P) * 0.5f - 0.5f;
+    const float dedup_rho = 72.0f / static_cast<float>(bs); // 72 native px at all binsizes
+    const int   f_rad     = std::max(1, 4 / bs);            // +-4 native px Frangi crest sampling
     for (const auto& pk : cands) {
         float rho_px = static_cast<float>(pk.r) - rho0;
         float th_deg = static_cast<float>(pk.t) * cfg.dtheta_deg;
@@ -1853,7 +1919,7 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
                 dth = 180.0f - dth;
                 drho = std::fabs(rho_px + ex.rho_px); // (theta=180-e, -rho) == (theta=e, +rho)
             }
-            if (dth <= 6.0f && drho <= 18.0f) { dup = true; break; }
+            if (dth <= 6.0f && drho <= dedup_rho) { dup = true; break; }
         }
         if (dup) continue;
 
@@ -1877,6 +1943,8 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
         // Count distinct parallel sinogram peaks at the same theta (+-2 deg) across different rho -> detects trailed-star / moving-target frames!
         {
             std::vector<int> prhos;
+            float min_dr = 32.0f / static_cast<float>(bs);
+            int   min_bin = std::max(6, 24 / bs);
             for (const auto& c2 : cands) {
                 if (c2.score < 10.0f) continue;
                 float t2 = static_cast<float>(c2.t) * cfg.dtheta_deg;
@@ -1884,9 +1952,9 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
                 float dth = std::fabs(t2 - th_deg);
                 float dr  = std::fabs(r2 - rho_px);
                 if (dth > 90.0f) { dth = 180.0f - dth; dr = std::fabs(r2 + rho_px); }
-                if (dth <= 2.0f && dr >= 8.0f) {
+                if (dth <= 2.0f && dr >= min_dr) {
                     bool seen = false;
-                    for (int pr : prhos) if (std::abs(pr - c2.r) < 6) { seen = true; break; }
+                    for (int pr : prhos) if (std::abs(pr - c2.r) < min_bin) { seen = true; break; }
                     if (!seen) prhos.push_back(c2.r);
                 }
             }
@@ -1900,14 +1968,14 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
                 float fr = (k + 0.5f) / 64.0f;
                 int bx = static_cast<int>(std::lround(td.x0_bin + fr * (td.x1_bin - td.x0_bin)));
                 int by = static_cast<int>(std::lround(td.y0_bin + fr * (td.y1_bin - td.y0_bin)));
-                if (bx >= 1 && bx < W - 1 && by >= 1 && by < H - 1) {
+                if (bx >= f_rad && bx < W - f_rad && by >= f_rad && by < H - f_rad) {
                     int nx0 = std::clamp(bx * bs, 0, src_w - 1);
                     int ny0 = std::clamp(by * bs, 0, src_h - 1);
                     uint16_t dq0 = static_cast<uint16_t>(img.dq[static_cast<size_t>(ny0) * src_w + nx0]);
                     if ((dq0 & (256u | 2048u)) != 0u) continue;
                     float best = 0.0f;
-                    for (int dy = -1; dy <= 1; ++dy)
-                        for (int dx = -1; dx <= 1; ++dx)
+                    for (int dy = -f_rad; dy <= f_rad; ++dy)
+                        for (int dx = -f_rad; dx <= f_rad; ++dx)
                             best = std::max(best, h_frangi[(by + dy) * W + (bx + dx)]);
                     fsum += best; ++fcnt;
                 }
@@ -1923,6 +1991,10 @@ bool run_hubble_mrt_gpu(const HstImageHost& img, const MrtConfig& cfg, MrtRunRes
             if (res.trails.size() >= 10) break;
         }
     }
+
+    // Extract strictly curved close-pass satellite/asteroid arcs from 2D Frangi map (after MRT to avoid straight-trail overlap!)
+    extract_curved_frangi_arcs(img, cfg.dq_ignore_mask, h_frangi, h_frangi_ang, W, H, bs, img.sci_ext,
+                               img.mtflag, res.psf_coh_e, res.trails, res.curved_arcs);
 
     if (!cfg.run_oracle) {
         if (!cfg.copy_arrays) {

@@ -205,14 +205,18 @@ static bool is_preserved_wcs_card(const std::string& k) {
 }
 
 static inline float read_be_f32(const uint8_t* p) {
-    uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
-    float f = 0.0f;
+    uint32_t u;
+    std::memcpy(&u, p, 4);
+    u = __builtin_bswap32(u);
+    float f;
     std::memcpy(&f, &u, 4);
     return f;
 }
 
 static inline int16_t read_be_i16(const uint8_t* p) {
-    uint16_t u = static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+    uint16_t u;
+    std::memcpy(&u, p, 2);
+    u = __builtin_bswap16(u);
     return static_cast<int16_t>(u);
 }
 
@@ -233,7 +237,7 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
 
     std::vector<HduInfo> hdus;
     uint64_t off = 0;
-    std::string filt1, filt2, filt_single, instrume, detector, obj_name, date_obs, expflag;
+    std::string filt1, filt2, filt_single, instrume, detector, obj_name, date_obs, expflag, scan_typ;
     bool mtflag = false;
     double exptime_s = 0.0, ra_targ = 0.0, dec_targ = 0.0;
     uint64_t hdr_streamed = 0;
@@ -288,6 +292,7 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
                     else if (h == 0 && k == "DATE-OBS") date_obs = trim_fits_val(card);
                     else if (h == 0 && k == "MTFLAG")   mtflag = (trim_fits_val(card) == "T");
                     else if (h == 0 && k == "EXPFLAG")  expflag = trim_fits_val(card);
+                    else if (h == 0 && k == "SCAN_TYP") scan_typ = trim_fits_val(card);
                     else if (h == 0 && k == "EXPTIME")  exptime_s = std::atof(trim_fits_val(card).c_str());
                     else if (h == 0 && k == "RA_TARG")  ra_targ = std::atof(trim_fits_val(card).c_str());
                     else if (h == 0 && k == "DEC_TARG") dec_targ = std::atof(trim_fits_val(card).c_str());
@@ -331,7 +336,9 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
         }
         const HduInfo& h_sci = hdus[sci_ext];
         const HduInfo& h_dq  = hdus[dq_ext];
-        if (h_sci.bitpix != -32 || h_dq.bitpix != 16 || h_sci.naxis1 <= 0 || h_sci.naxis2 <= 0) {
+        if (h_sci.extname != "SCI" || h_dq.extname != "DQ" ||
+            h_sci.bitpix != -32 || h_dq.bitpix != 16 || h_sci.naxis1 <= 0 || h_sci.naxis2 <= 0) {
+            if (!out_chips.empty()) continue; // 1-chip WFC3/ACS exposure (e.g. HDU 4 is D2IMARR, not SCI 2)
             if (!quiet) std::fprintf(stderr, "[s3-hst] Unexpected SCI/DQ format for ext=%d (%s)\n", sci_ext, dataset.c_str());
             return false;
         }
@@ -343,6 +350,7 @@ bool stream_hst_acs_s3_multi(const std::string& s3_url, const std::vector<int>& 
         out.filter_name      = filter_name;
         out.date_obs         = date_obs;
         out.expflag          = expflag;
+        out.scan_typ         = scan_typ;
         out.mtflag           = mtflag;
         out.sci_ext          = sci_ext;
         out.exptime_s        = exptime_s;

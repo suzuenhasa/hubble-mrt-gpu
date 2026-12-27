@@ -13,6 +13,7 @@ struct HstImageHost {
     std::string filter_name;
     std::string date_obs;
     std::string expflag;
+    std::string scan_typ;
     bool        mtflag       = false;
     int         sci_ext      = 4; // 1 (WFC2) or 4 (WFC1) — STScI acstools example uses ext=4!
     double      exptime_s    = 0.0;

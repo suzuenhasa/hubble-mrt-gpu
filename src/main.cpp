@@ -230,6 +230,8 @@ static int run_manifest_batch(
                    << ",\"bg_med\":" << (bg_meds.empty() ? 0.0f : bg_meds[0])
                    << ",\"img_std\":" << (img_stds.empty() ? 0.0f : img_stds[0])
                    << ",\"mtflag\":" << (c0.mtflag ? 1 : 0)
+                   << ",\"expflag\":\"" << json_esc(c0.expflag) << "\""
+                   << ",\"scan_typ\":\"" << json_esc(c0.scan_typ) << "\""
                    << ",\"psf_n\":" << psf_n
                    << ",\"psf_e\":" << psf_e
                    << ",\"psf_th\":" << psf_th
