@@ -1103,7 +1103,8 @@ static void finalize_trail_from_gpu_segments(
         rflg |= 16;
     }
     if (td.persistence < 0.65f || (td.persistence < 0.75f && td.frangi_score < 0.50f) ||
-        (td.fwhm_px > 18.0f && td.frangi_score < 0.55f) ||
+        (td.fwhm_px > 18.0f && td.frangi_score < 0.55f &&
+         !(td.seg_cv <= 0.15f && td.persistence >= 0.90f)) ||
         (td.fwhm_px >= 20.0f && td.seg_cv > 0.35f)) {
         rflg |= 32;
     }
