@@ -108,9 +108,9 @@ def main():
     )
     fig.text(
         0.5, 0.927,
-        f"{len(acs_el)+len(wfc_el):,} Eligible Science Exposures ({len(acs_el):,} ACS/WFC + {len(wfc_el):,} WFC3/UVIS; {n_ok:,}/36,331 ok  |  {tot_elig_hr:,.0f} Eligible Hours)  |  "
-        f"{n_tr_tot:,} Chip Trails ({n_cr_tot:,} Unique Crossings) in {n_hit_tot:,} Exposures  |  0 Native Endpoint Residuals > 0.22 px",
-        ha="center", fontsize=9.6, color="#94A3B8"
+        f"{len(acs_el)+len(wfc_el):,} Eligible Two-Chip Exposures ({len(acs_el):,} ACS/WFC + {len(wfc_el):,} WFC3/UVIS; {n_ok:,}/36,331 ok  |  {tot_elig_hr:,.0f} Eligible Hours)  |  "
+        f"{n_tr_tot:,} Chip Trails ({n_cr_tot:,} Candidate Crossings) in {n_hit_tot:,} Exposures  |  All Native Endpoints < 0.23 px",
+        ha="center", fontsize=9.5, color="#94A3B8"
     )
 
     # ========================================================================
@@ -143,17 +143,15 @@ def main():
         return np.array(vals), np.array(errs)
 
     acs_br, acs_br_e = yearly_kruk_pct(acs_el, broad_only=True, fov_scale=1.0)
-    wfc_br, wfc_br_e = yearly_kruk_pct(wfc_el, broad_only=True, fov_scale=202.0 / 162.0)
+    wfc_br, wfc_br_e = yearly_kruk_pct(wfc_el, broad_only=True, fov_scale=202.0 / 160.0)
     acs_v60_br, _    = yearly_kruk_pct(acs_v60, broad_only=True, fov_scale=1.0)
 
     axA.errorbar(x_yr, acs_br, yerr=acs_br_e, fmt="-o", color="#38BDF8", lw=2.4, ms=7.2, capsize=4,
                  label=f"ACS/WFC v6.2.1 Broad ≥400nm: {acs_br[0]:.2f}% → {acs_br[-1]:.2f}% / 11.2m")
     axA.errorbar(x_yr, wfc_br, yerr=wfc_br_e, fmt="-s", color="#22C55E", lw=2.2, ms=6.5, capsize=4,
-                 label=f"WFC3/UVIS v6.2.1 Broad ≥400nm (ACS-eq FOV): {wfc_br[0]:.2f}% → {wfc_br[4]:.2f}% (2025)")
+                 label=f"WFC3/UVIS v6.2.1 Two-Chip Broad ≥400nm (202\"/160\"): {wfc_br[0]:.2f}% → {wfc_br[4]:.2f}% (2025)")
     axA.plot(x_yr, acs_v60_br, "--", color="#94A3B8", lw=1.6, alpha=0.85,
              label=f"Historical v6.0 ACS/WFC Broad ≥400nm ({acs_v60_br[0]:.2f}% → {acs_v60_br[-1]:.2f}%)")
-    axA.scatter([0], [4.3], marker="*", s=190, color="#FDE047", zorder=7,
-                label="Kruk et al. (2023) 2018–2021 ACS/WFC Baseline (4.3%)")
 
     for xi, (v, e, vw) in enumerate(zip(acs_br, acs_br_e, wfc_br)):
         if vw > v and xi in (2, 3, 4):
@@ -161,17 +159,17 @@ def main():
                      bbox=dict(boxstyle="round,pad=0.14", facecolor="#0B0F17", edgecolor="none", alpha=0.82))
         else:
             axA.text(xi, v + e + 0.32, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.1, fontweight="bold", color="#7DD3FC")
-    axA.annotate("H2 2026 MAST\nproprietary gap\n(48 crossings)", xy=(5, wfc_br[5]), xytext=(3.85, 3.1),
+    axA.annotate("H2 2026 MAST\nproprietary gap\n(47 crossings)", xy=(5, wfc_br[5]), xytext=(3.85, 3.1),
                  fontsize=7.8, color="#86EFAC", ha="center",
                  arrowprops=dict(arrowstyle="->", color="#4ADE80", lw=1.0),
                  bbox=dict(boxstyle="round,pad=0.22", facecolor="#0B0F17", edgecolor="#4ADE80", lw=0.7))
 
     axA.set_xticks(x_yr)
     axA.set_xticklabels(["2021\n(Oct–Dec)", "2022", "2023", "2024", "2025", "2026\n(Jan–Nov)"], fontsize=9.0, fontweight="bold")
-    axA.set_ylabel("Unique Crossings per 11.2-min Exposure (%, ACS-eq FOV)")
+    axA.set_ylabel("Standardized Crossings per 11.2-min Exposure (%, ACS-eq FOV)")
     axA.set_ylim(0, max(max(acs_br + acs_br_e), max(wfc_br + wfc_br_e)) * 1.28)
-    axA.set_title("A. Kruk-Matched Broadband (≥400 nm) Eligible Crossing Rate (v6.2.1 vs v6.0)",
-                  fontsize=10.6, fontweight="bold", pad=8)
+    axA.set_title("A. Kruk-Style Standardized Crossing Rate (Broadband ≥400 nm, 202\"/160\" FOV)",
+                  fontsize=10.4, fontweight="bold", pad=8)
     axA.grid(True, alpha=0.25, linestyle="--")
     axA.legend(loc="upper left", fontsize=7.8, framealpha=0.92, facecolor="#0F172A", edgecolor="#334155")
 
@@ -225,18 +223,18 @@ def main():
     bins_fw = np.geomspace(0.55, 62.0, 42)
 
     axC.hist(fw_gcr, bins=bins_fw, color="#F43F5E", alpha=0.80, edgecolor="#0B0F17", lw=0.6,
-             label=f"Grazing Cosmic Rays (N={len(fw_gcr)}, med={np.median(fw_gcr):.2f} px, 0.0% dual-chip)")
+             label=f"Narrow Vetoes (N={len(fw_gcr)}, med={np.median(fw_gcr):.2f} px; 0/102 pre-veto <1.4 px dual-chip)")
     axC.hist(fw_acs, bins=bins_fw, color="#38BDF8", alpha=0.58, edgecolor="#0B0F17", lw=0.6,
-             label=f"ACS/WFC Satellites (N={len(fw_acs):,}, med={np.median(fw_acs):.1f} px)")
+             label=f"ACS/WFC Candidates (N={len(fw_acs):,}, med={np.median(fw_acs):.1f} px)")
     axC.hist(fw_wfc3, bins=bins_fw, color="#22C55E", alpha=0.58, edgecolor="#0B0F17", lw=0.6,
-             label=f"WFC3/UVIS Satellites (N={len(fw_wfc3):,}, med={np.median(fw_wfc3):.1f} px)")
+             label=f"WFC3/UVIS Two-Chip Candidates (N={len(fw_wfc3):,}, med={np.median(fw_wfc3):.1f} px)")
     axC.axvline(1.85, color="#FDE047", ls="--", lw=1.4, alpha=0.9)
     ylim_c = axC.get_ylim()[1]
     axC.set_ylim(0, ylim_c * 1.28)
-    axC.text(1.05, ylim_c * 0.44, "Unclamped GCR\npeak (1.08 px)\n0/103 dual-chip", color="#FDA4AF",
-             fontsize=8.0, fontweight="bold", ha="center",
+    axC.text(1.05, ylim_c * 0.44, "Narrow vetoes\nmed = 1.08 px\n(0/102 <1.4 px\npre-veto dual)", color="#FDA4AF",
+             fontsize=7.6, fontweight="bold", ha="center",
              bbox=dict(boxstyle="round,pad=0.22", facecolor="#0B0F17", edgecolor="#F43F5E", lw=0.7))
-    axC.annotate("HST 2.4m diffraction\nwall (~1.85 px)\n0% → 49–65% dual-chip",
+    axC.annotate("Pre-veto dual-chip\njumps 0% (<1.4 px)\n→ 48–63% (≥1.85 px)",
                  xy=(1.85, ylim_c * 1.02), xytext=(1.62, ylim_c * 1.02),
                  color="#FDE047", fontsize=7.5, fontweight="bold", ha="right", va="center",
                  arrowprops=dict(arrowstyle="->", color="#FDE047", lw=1.0),
@@ -247,8 +245,8 @@ def main():
     axC.set_xticklabels(["0.6", "1.0", "1.85", "3", "5", "10", "20", "40", "60"])
     axC.get_xaxis().set_minor_formatter(matplotlib.ticker.NullFormatter())
     axC.set_xlabel("Cross-Trail Gaussian FWHM (native HST pixels, log scale; floor = 0.59 px)")
-    axC.set_ylabel("Transient-Verified Chip Trails")
-    axC.set_title("C. Unclamped Bimodal Width Distribution: Grazing Cosmic Rays vs. Defocused Satellites",
+    axC.set_ylabel("Chip-Level Trail Candidates")
+    axC.set_title("C. Unclamped Width Distribution: Narrow Vetoes vs. Candidate Satellite Trails",
                   fontsize=10.2, fontweight="bold", pad=8)
     axC.grid(True, alpha=0.25, linestyle="--")
     axC.legend(loc="upper right", fontsize=7.8, framealpha=0.92, facecolor="#0F172A", edgecolor="#334155")
@@ -270,7 +268,7 @@ def main():
     axD.set_xticks(np.arange(0, 181, 30))
     axD.set_xlabel("Detected Trail Position Angle θ in Detector Frame (degrees)")
     axD.set_ylabel("Verified Chip Trails per 15° Bin")
-    axD.set_title("D. Detector-Frame Angle Isotropy (No 0°/90° Hot-Column or Diffraction-Spike Pile-Up)",
+    axD.set_title("D. Detector-Frame Angle Distribution (0°–180°; Rectangular Chip Geometry)",
                   fontsize=10.2, fontweight="bold", pad=8)
     axD.grid(True, axis="y", alpha=0.25, linestyle="--")
     axD.legend(loc="upper left", fontsize=8.3, framealpha=0.92, facecolor="#0F172A", edgecolor="#334155")

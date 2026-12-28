@@ -79,7 +79,35 @@ def _gap_miss_px(inst, a, b):
     return max(0.0, top - max(float(a["y0"]), float(a["y1"])), min(float(b["y0"]), float(b["y1"])))
 
 
-def assign_transits(inst, trails, angle_tol=5.0, max_gap_miss=100.0):
+def seam_offset_px(inst, a, b):
+    """Conservative detector-space screen, with SCI 1 below SCI 4.
+
+    Collapse the physical gap. Project the displacement between facing
+    endpoints onto the mean Radon normal. This is not a WCS residual.
+    Unlike a plain x-distance cut it allows nearly horizontal trails.
+    """
+    top = CHIP_HEIGHT[inst] - 1.0
+    def endpoint(t, choose):
+        return choose(((float(t["x0"]), float(t["y0"])),
+                       (float(t["x1"]), float(t["y1"]))), key=lambda xy: xy[1])
+    x1, y1 = endpoint(a, max)
+    x4, y4 = endpoint(b, min)
+    delta = (float(b["th"]) - float(a["th"]) + 90.0) % 180.0 - 90.0
+    theta = math.radians(float(a["th"]) + delta * 0.5)
+    return abs((x4 - x1) * math.cos(theta) - (top - y1 + y4) * math.sin(theta))
+
+
+def compatible_pair(inst, t, u, angle_tol, max_gap_miss, max_seam_offset_px):
+    if {t["ext"], u["ext"]} != {1, 4}:
+        return False
+    a, b = (t, u) if t["ext"] == 1 else (u, t)
+    return (angle_diff_deg(t["th"], u["th"]) <= angle_tol
+            and _gap_miss_px(inst, a, b) <= max_gap_miss
+            and (max_seam_offset_px is None or
+                 seam_offset_px(inst, a, b) <= max_seam_offset_px))
+
+
+def assign_transits(inst, trails, angle_tol=5.0, max_gap_miss=100.0, max_seam_offset_px=None):
     """Pair opposite-chip detections into unique satellite transits (angle + facing-edge check)."""
     edges = []
     for i, a in enumerate(trails):
@@ -89,7 +117,7 @@ def assign_transits(inst, trails, angle_tol=5.0, max_gap_miss=100.0):
             if b["ext"] != 4:
                 continue
             dth = angle_diff_deg(a["th"], b["th"])
-            if dth <= angle_tol and _gap_miss_px(inst, a, b) <= max_gap_miss:
+            if compatible_pair(inst, a, b, angle_tol, max_gap_miss, max_seam_offset_px):
                 edges.append((dth, i, j))
     used = {}
     tid = 0
@@ -108,7 +136,8 @@ def assign_transits(inst, trails, angle_tol=5.0, max_gap_miss=100.0):
 
 
 def cross_check(in_jsonl, out_jsonl, out_ecsv, out_exposures="",
-                theta_tol=2.5, rho_tol=80.0, binsize=2, recompute_rho=False):
+                theta_tol=2.5, rho_tol=80.0, binsize=2, recompute_rho=False,
+                max_seam_offset_px=None, require_two_chips=False):
     # Deduplicate by (instrument, obs_id), keeping the latest complete record (e.g., after retry)
     recs_by_key = {}
     rec_order = []
@@ -138,6 +167,8 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, out_exposures="",
     by_visit = collections.defaultdict(list)
     for r in recs:
         elig, reason = exposure_eligibility(r)
+        if elig and require_two_chips and int(r.get("n_chips") or 0) != 2:
+            elig, reason = False, "requires_two_chips"
         r["eligible"] = elig
         r["ineligible_reason"] = reason
         if elig:
@@ -239,9 +270,7 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, out_exposures="",
         stage2_pass = []
         for t in stage1_pass:
             dual_chip = any(
-                u is not t and u.get("ext") != t.get("ext")
-                and angle_diff_deg(u["th"], t["th"]) <= 5.0
-                and _gap_miss_px(inst, t if t["ext"] == 1 else u, u if t["ext"] == 1 else t) <= 100.0
+                u is not t and compatible_pair(inst, t, u, 5.0, 100.0, max_seam_offset_px)
                 for u in stage1_pass
             )
             fw = float(t.get("fwhm", 99.0))
@@ -304,7 +333,8 @@ def cross_check(in_jsonl, out_jsonl, out_ecsv, out_exposures="",
                 t["final_confirmed"] = 0
                 n_slew_rejected += 1
         else:
-            n_transits_exp = assign_transits(inst, stage3_pass, angle_tol=5.0, max_gap_miss=100.0)
+            n_transits_exp = assign_transits(inst, stage3_pass, angle_tol=5.0, max_gap_miss=100.0,
+                                             max_seam_offset_px=max_seam_offset_px)
             for t in stage3_pass:
                 t["final_confirmed"] = 1
                 if t["visit_status"] == "single_visit":
@@ -414,9 +444,17 @@ def main():
     ap.add_argument("--rho-tol", type=float, default=80.0, help="Rho offset match tolerance in binned px")
     ap.add_argument("--binsize", type=int, default=2, help="Binned grid factor for canonical rho recomputation")
     ap.add_argument("--recompute-rho", action="store_true", help="Recompute canonical rho_px from native endpoints (for legacy v6.0 JSONL)")
+    ap.add_argument("--max-seam-offset-px", type=float, default=None,
+                    help="Opt-in transverse seam cutoff in native pixels, e.g. 100. Omit for frozen pairing.")
+    ap.add_argument("--require-two-chips", action="store_true",
+                    help="Exclude records without two chips before forming visit groups.")
     args = ap.parse_args()
+    if args.max_seam_offset_px is not None and (not math.isfinite(args.max_seam_offset_px)
+                                                or args.max_seam_offset_px < 0):
+        ap.error("--max-seam-offset-px must be finite and nonnegative")
     cross_check(args.in_jsonl, args.out_jsonl, args.out_ecsv, args.out_exposures,
-                args.theta_tol, args.rho_tol, args.binsize, args.recompute_rho)
+                args.theta_tol, args.rho_tol, args.binsize, args.recompute_rho,
+                args.max_seam_offset_px, args.require_two_chips)
 
 
 if __name__ == "__main__":
